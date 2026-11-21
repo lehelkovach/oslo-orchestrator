@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Playwright-like session acquire/release on the orchestrator (mock runtime)."""
 
-import os
 import unittest
 
 from orchestrator import server as orch
@@ -71,29 +70,8 @@ class UserSessionTests(unittest.TestCase):
         self.assertEqual(r.status_code, 400)
 
 
-class RedroidProvisionTests(unittest.TestCase):
-    def setUp(self):
-        orch.ORCH_DEPLOY_MODE = "redroid"
-        orch.ORCH_MAX_INSTANCES = 3
-        orch.ORCH_API_TOKEN = ""
-        orch._instances.clear()
-        orch._leases.clear()
-        orch._user_sessions.clear()
-        self._prev_dry = os.environ.get("ORCH_REDROID_DRY_RUN")
-        os.environ["ORCH_REDROID_DRY_RUN"] = "1"
-
-    def tearDown(self):
-        orch.ORCH_DEPLOY_MODE = "mock"
-        if self._prev_dry is None:
-            os.environ.pop("ORCH_REDROID_DRY_RUN", None)
-        else:
-            os.environ["ORCH_REDROID_DRY_RUN"] = self._prev_dry
-
-    def test_redroid_dry_run_provision(self):
-        inst = orch._provision_instance()
-        self.assertEqual(inst["runtime"], "redroid")
-        self.assertTrue(inst["adb_connect"].startswith("127.0.0.1:"))
-        self.assertEqual(inst["mode"], "redroid")
+# Local Redroid provisioning: see tests/test_phone_scripts.py (runs a stub of
+# redroid-up.sh; the real script and its own tests live in redroid-cloud-phone).
 
 
 if __name__ == "__main__":

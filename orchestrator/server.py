@@ -72,13 +72,11 @@ except ImportError:  # pragma: no cover - exercised only where the dep is missin
     _WsClosed = Exception
 
 try:
-    from api.cloudphone_logging import configure as _configure_logging
-    from api.cloudphone_logging import redact, recent_logs
-except ImportError:
-    import sys as _sys
-    _sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from api.cloudphone_logging import configure as _configure_logging
-    from api.cloudphone_logging import redact, recent_logs
+    from orchestrator.cloudphone_logging import configure as _configure_logging
+    from orchestrator.cloudphone_logging import redact, recent_logs
+except ImportError:  # running server.py directly
+    from cloudphone_logging import configure as _configure_logging  # type: ignore
+    from cloudphone_logging import redact, recent_logs  # type: ignore
 
 app = Flask(__name__)
 
@@ -137,14 +135,31 @@ ORCH_CUTTLEFISH_GOLDEN_IMAGE_ID = os.environ.get(
 ORCH_MAX_INSTANCES = int(os.environ.get("ORCH_MAX_INSTANCES", "5"))
 ORCH_MAX_REDROID_INSTANCES = int(os.environ.get("ORCH_MAX_REDROID_INSTANCES", "3"))
 ORCH_MAX_CUTTLEFISH_INSTANCES = int(os.environ.get("ORCH_MAX_CUTTLEFISH_INSTANCES", "2"))
-ORCH_DEPLOY_SCRIPT = os.environ.get(
-    "ORCH_DEPLOY_SCRIPT",
-    str(Path(__file__).resolve().parents[1] / "scripts" / "deploy-from-golden.sh")
-)
-ORCH_REDROID_UP_SCRIPT = os.environ.get(
-    "ORCH_REDROID_UP_SCRIPT",
-    str(Path(__file__).resolve().parents[1] / "scripts" / "redroid-up.sh")
-)
+
+
+def _phone_script_paths(env, here):
+    """Where the phone repo's scripts are.
+
+    Phone images live in their own repositories (redroid-cloud-phone,
+    cuttlefish-cloud-phone). The orchestrator runs two of their scripts:
+    `redroid-up.sh` (local containers) and `deploy-from-golden.sh` (OCI hosts).
+    ORCH_PHONE_SCRIPTS_DIR points at a checkout's `scripts/`; by default a
+    clone of redroid-cloud-phone next to this repo. The per-script variables
+    override it.
+    """
+    default_dir = Path(here).resolve().parents[2] / "redroid-cloud-phone" / "scripts"
+    scripts_dir = env.get("ORCH_PHONE_SCRIPTS_DIR") or str(default_dir)
+    return {
+        "dir": scripts_dir,
+        "redroid_up": env.get("ORCH_REDROID_UP_SCRIPT") or str(Path(scripts_dir) / "redroid-up.sh"),
+        "deploy": env.get("ORCH_DEPLOY_SCRIPT") or str(Path(scripts_dir) / "deploy-from-golden.sh"),
+    }
+
+
+_PHONE_SCRIPTS = _phone_script_paths(os.environ, __file__)
+ORCH_PHONE_SCRIPTS_DIR = _PHONE_SCRIPTS["dir"]
+ORCH_DEPLOY_SCRIPT = _PHONE_SCRIPTS["deploy"]
+ORCH_REDROID_UP_SCRIPT = _PHONE_SCRIPTS["redroid_up"]
 ORCH_REDROID_ADB_PORT_BASE = int(os.environ.get("ORCH_REDROID_ADB_PORT_BASE", "5555"))
 ORCH_OCI_PROFILE = os.environ.get("ORCH_OCI_PROFILE", "DEFAULT")
 ORCH_OCI_CONFIG = os.environ.get("ORCH_OCI_CONFIG", str(Path.home() / ".oci" / "config"))

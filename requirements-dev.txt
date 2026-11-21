@@ -1,0 +1,3 @@
+-r orchestrator/requirements.txt
+coverage
+pytest

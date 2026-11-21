@@ -8,7 +8,7 @@ import re
 import subprocess
 import unittest
 
-from api import cloudphone_logging as cpl
+from orchestrator import cloudphone_logging as cpl
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOG_SH = os.path.join(ROOT, "scripts", "lib", "log.sh")

@@ -178,55 +178,8 @@ class RuntimePoolTests(unittest.TestCase):
         self.assertEqual(inst["runtime"], RUNTIME_CUTTLEFISH)
 
 
-class ScriptSmokeTests(unittest.TestCase):
-    def test_redroid_up_dry_run_json(self):
-        from pathlib import Path
-        import subprocess
-        root = Path(__file__).resolve().parents[1]
-        r = subprocess.run(
-            ["bash", str(root / "scripts" / "redroid-up.sh"), "--dry-run", "--json", "--name", "pool-ci"],
-            capture_output=True, text=True, check=False,
-        )
-        self.assertEqual(r.returncode, 0, r.stderr)
-        data = json.loads(r.stdout.strip().splitlines()[-1])
-        self.assertEqual(data["runtime"], "redroid")
-        self.assertEqual(data["status"], "started")
-        self.assertIn("no camera", r.stderr.lower())
-
-    def test_install_redroid_dry_run(self):
-        from pathlib import Path
-        import subprocess
-        root = Path(__file__).resolve().parents[1]
-        r = subprocess.run(
-            ["bash", str(root / "scripts" / "install-redroid-cloud-phone.sh"), "--dry-run"],
-            capture_output=True, text=True, check=False,
-        )
-        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-        out = r.stdout.lower()
-        self.assertIn("redroid", out)
-        self.assertIn("none", out)
-
-    def test_deploy_redroid_dry_run(self):
-        from pathlib import Path
-        import subprocess
-        root = Path(__file__).resolve().parents[1]
-        r = subprocess.run(
-            ["bash", str(root / "scripts" / "deploy-redroid-oci.sh"), "--dry-run", "--name", "lab"],
-            capture_output=True, text=True, check=False,
-        )
-        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-        self.assertIn("runtime: redroid", r.stdout.lower())
-
-    def test_cli_help_lists_both_runtimes(self):
-        from pathlib import Path
-        import subprocess
-        root = Path(__file__).resolve().parents[1]
-        r = subprocess.run(["bash", str(root / "cloud-phone"), "help"], capture_output=True, text=True)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("redroid-up", r.stdout)
-        self.assertIn("gapps-install", r.stdout)
-        self.assertIn("deploy-redroid", r.stdout)
-        self.assertIn("Cuttlefish", r.stdout)
+# Script smoke tests (redroid-up.sh, install/deploy dry runs, the cloud-phone CLI)
+# live with those scripts in redroid-cloud-phone.
 
 
 if __name__ == "__main__":

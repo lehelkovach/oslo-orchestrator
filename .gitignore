@@ -19,11 +19,6 @@ oci_config
 .env.local
 .env.*.local
 
-# Operator-supplied GApps blobs (never commit)
-gapps.zip
-**/gapps.zip
-/opt/gapps/
-
 # Instance-specific (may contain IPs)
 instance_ip.txt
 instance_ocid.txt
@@ -91,7 +86,3 @@ htmlcov/
 ehthumbs.db
 Desktop.ini
 
-# GApps blobs (never commit)
-gapps.zip
-*.apk
-/opt/gapps/

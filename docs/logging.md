@@ -16,7 +16,7 @@ to DEBUG so ADB argv, Appium W3C payloads, and VNC frame ticks all show up.
 
 Values under keys such as `password`, `token`, `authorization`, `secret` and
 `api_key` are replaced with `***` when a payload is logged through `redact()`.
-Not every log call uses it; see [SECURITY.md](../SECURITY.md).
+Not every log call uses it; see [SECURITY.md](https://github.com/lehelkovach/redroid-cloud-phone/blob/master/SECURITY.md).
 
 ## Labels
 
@@ -51,7 +51,7 @@ An unknown label degrades to `SYS` rather than corrupting the column.
 | `LOG_RING_SIZE` | Lines kept in memory for `GET /logs` (default 4000) |
 | `ORCH_LOG_LEVEL` | Orchestrator level; falls back to `LOG_LEVEL` |
 
-All settings, with their source lines, are in [configuration.md](configuration.md).
+All settings, with their source lines, are in [configuration.md](https://github.com/lehelkovach/redroid-cloud-phone/blob/master/docs/configuration.md).
 
 ## Read recent lines over HTTP
 

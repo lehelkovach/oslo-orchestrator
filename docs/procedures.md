@@ -48,7 +48,7 @@ curl -s $ORCH/procedures/surfaces -H "Authorization: Bearer $ORCH_API_TOKEN"
 | `swipe` | `x1`, `y1`, `x2`, `y2`, `duration_ms` (300) | `POST /device/input` |
 | `wait` | `duration_ms` | none; the orchestrator sleeps |
 | `read` | | `POST /device/ui` |
-| `screenshot` | | `POST /device/screenshot/base64` (see [ROADMAP.md](../ROADMAP.md): that route only accepts GET) |
+| `screenshot` | | `POST /device/screenshot/base64` (see [ROADMAP.md](https://github.com/lehelkovach/redroid-cloud-phone/blob/master/ROADMAP.md): that route only accepts GET) |
 | `shell` | `command` | `POST /adb/shell` |
 | `install` | `path` | `POST /apps/install` (see ROADMAP.md: no such route exists) |
 | `submit` | | Enter key |

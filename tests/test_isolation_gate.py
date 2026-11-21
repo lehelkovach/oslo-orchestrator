@@ -29,7 +29,7 @@ import unittest
 import requests
 import simple_websocket
 
-from api.cloudphone_logging import recent_logs
+from orchestrator.cloudphone_logging import recent_logs
 from orchestrator import browser_pool as bp
 from orchestrator import server as orch
 from orchestrator import user_volumes as uv

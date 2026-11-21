@@ -1,4 +1,4 @@
-# Labeled logging for shell scripts. Mirrors api/cloudphone_logging.py.
+# Labeled logging for shell scripts. Mirrors orchestrator/cloudphone_logging.py.
 #
 #   source "$(dirname "${BASH_SOURCE[0]}")/lib/log.sh"
 #   LOG_TYPE=RDR

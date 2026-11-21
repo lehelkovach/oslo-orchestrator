@@ -2,7 +2,7 @@
 
 The orchestrator (`orchestrator/server.py`) keeps a pool of phones, gives each
 user one phone at a time, relays calls to the phone's Control API and runs
-procedures. Start it with `./cloud-phone orchestrator-run`, or install
+procedures. Start it with `python3 orchestrator/server.py`, or install
 `systemd/cloud-phone-orchestrator.service`. It also leases per-owner browsers
 (the `chrome` pool) and is the authenticated relay for every browser and phone
 command: see [isolation.md](../isolation.md).
@@ -161,12 +161,12 @@ How instances are provisioned depends on `ORCH_DEPLOY_MODE`:
 `ORCH_PHONE_PROVIDER=oci` overrides the automation column in every mode: one
 OCI Compute instance per phone from `ORCH_OCI_IMAGE_ID`, through the SDK with
 an instance principal, capped by `ORCH_OCI_MAX_INSTANCES` and
-`ORCH_OCI_MAX_LAUNCHES_PER_HOUR` ([deploy-oci.md](../deploy-oci.md#phones-as-oci-instances-orch_phone_provideroci)).
+`ORCH_OCI_MAX_LAUNCHES_PER_HOUR` ([deploy-oci.md](https://github.com/lehelkovach/redroid-cloud-phone/blob/master/docs/deploy-oci.md#phones-as-oci-instances-orch_phone_provideroci)).
 
 ## Hibernated hosts
 
 With `ORCH_HIBERNATE_ALLOWLIST` set, phone hosts on it are stopped when idle
-and started again on demand ([deploy-oci.md](../deploy-oci.md#hibernate-idle-phone-hosts-orch_hibernate_allowlist)).
+and started again on demand ([deploy-oci.md](https://github.com/lehelkovach/redroid-cloud-phone/blob/master/docs/deploy-oci.md#hibernate-idle-phone-hosts-orch_hibernate_allowlist)).
 `POST /sessions`, `POST /instances/<id>/lease` and `/phones/<id>/…` on a
 stopped host keep the lease and answer
 `503 {"status": "waking", "code": "waking", "eta_seconds", "retry_after", "error": "Waking the cloud phone, about N min"}`

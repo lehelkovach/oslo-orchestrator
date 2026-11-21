@@ -6,7 +6,6 @@ proprietary GApps zip. Live bake is R4 (`CLOUD_PHONE_LIVE=1`).
 """
 
 import os
-import subprocess
 import sys
 import time
 import unittest
@@ -14,7 +13,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from fixtures.fake_control import make_control_app
-from harness import ROOT, FlaskThread, OrchestratorProc, find_free_port
+from harness import FlaskThread, OrchestratorProc, find_free_port
 
 
 class DualPoolLadderE2ETests(unittest.TestCase):
@@ -152,23 +151,8 @@ class DualPoolLadderE2ETests(unittest.TestCase):
         # The refusal must not tell Dave whose data is on the box.
         self.assertNotIn("alice", reused.json().get("error", "").lower())
 
-    def test_r3_07_verify_phone_script_requires_gapps_on_redroid_only(self):
-        script = ROOT / "scripts" / "verify-redroid-phone.sh"
-        ok = subprocess.run(
-            ["bash", str(script), "--vm", "127.0.0.1", "--require-gapps"],
-            capture_output=True,
-            text=True,
-            env={**os.environ, "API_PORT": str(self.redroid.port)},
-        )
-        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
-
-        bad = subprocess.run(
-            ["bash", str(script), "--vm", "127.0.0.1", "--require-gapps"],
-            capture_output=True,
-            text=True,
-            env={**os.environ, "API_PORT": str(self.camera.port)},
-        )
-        self.assertNotEqual(bad.returncode, 0, "cuttlefish health must fail --require-gapps")
+    # r3_07 (verify-redroid-phone.sh --require-gapps) lives with that script in
+    # redroid-cloud-phone.
 
     def test_r3_08_verbose_logs_cover_appium_commandlets_and_vnc(self):
         alice = self._alice_session()

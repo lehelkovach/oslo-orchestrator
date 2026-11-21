@@ -164,7 +164,7 @@ Operations and procedure results are still in memory.
   `config/orchestrator.env.example`). Installing it is a manual step.
 
 **Upgrade note.** The old default bind was `0.0.0.0` with no token required.
-An orchestrator started the old way (`./cloud-phone orchestrator-run` with no
+An orchestrator started the old way (`python3 orchestrator/server.py` with no
 `ORCH_HOST`/`ORCH_API_TOKEN`) now refuses to start. Set `ORCH_API_TOKEN` and
 `ORCH_HOST` (the host's private address) before upgrading a running one.
 
@@ -323,7 +323,7 @@ the volume. Camera (Cuttlefish) leases are unchanged.
 `tests/test_isolation.py` (units) and `tests/test_isolation_gate.py` (the
 two-owner gate through a live orchestrator in mock mode, a real-process
 restart, an optional real-Chromium check, and a negative control that proves
-the detector fires on a shared browser). Both run in `./cloud-phone test`.
+the detector fires on a shared browser). Both run in `./scripts/run-tests.sh`.
 
 Per-owner volumes: `tests/test_user_volumes.py` (command sequences, keys,
 paths, quotas, host guard, alerts and the server wiring, against a fake host

@@ -7,13 +7,16 @@ TDD ladder can assert the same stream a live phone would produce.
 from flask import Flask, jsonify, request
 
 try:
-    from api.cloudphone_logging import configure, recent_logs, redact
-    from api import ui_control
-    from api import viewport
-except ImportError:
-    from cloudphone_logging import configure, recent_logs, redact  # type: ignore
-    import ui_control  # type: ignore
-    import viewport  # type: ignore
+    from orchestrator.cloudphone_logging import configure, recent_logs, redact
+    from tests.fixtures.phone import ui_control
+    from tests.fixtures.phone import viewport
+except ImportError:  # script suites put tests/ on sys.path
+    import os as _os
+    import sys as _sys
+    _sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))))
+    from orchestrator.cloudphone_logging import configure, recent_logs, redact
+    from tests.fixtures.phone import ui_control
+    from tests.fixtures.phone import viewport
 
 
 def make_control_app(runtime="redroid"):

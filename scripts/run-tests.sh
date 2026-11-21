@@ -1,14 +1,12 @@
 #!/bin/bash
-# Unified test runner with coverage + dual-pool ladder suites.
+# Orchestrator test runner with coverage.
 #
-#   ./cloud-phone test                # offline suites (no device, no OCI)
-#   ./cloud-phone test --coverage     # + line coverage report
-#   ./cloud-phone test --suite procedures
-#   ./cloud-phone test --suite runtime-pool
-#   ./cloud-phone test --live --api-url http://127.0.0.1:8080
+#   ./scripts/run-tests.sh                 # all offline suites
+#   ./scripts/run-tests.sh --coverage      # + line coverage report
+#   ./scripts/run-tests.sh --suite hibernate
 #
-# Offline suites never touch a phone, Docker, or OCI, so they are safe in CI.
-# Live suites need a reachable Control API and are skipped unless --live.
+# Every suite here is offline: fake phones, fake volumes, fake OCI. None touch
+# a real phone, Docker or a cloud account, so they are safe anywhere.
 
 set -uo pipefail
 
@@ -21,28 +19,27 @@ cd "$PROJECT_ROOT"
 
 OFFLINE_SUITES=(
     "logging:tests.test_logging"
-    "control-api:tests.test_control_api"
-    "device-input:tests.test_device_input"
+    "phone-scripts:tests.test_phone_scripts"
     "procedures:tests.test_procedures"
     "orchestrator:tests.test_orchestrator_unit"
     "sessions:tests.test_user_sessions"
     "browser-slots:tests.test_browser_slots"
-    "gapps:tests.test_gapps_zip"
-    "gapps-health:tests.test_gapps_health"
-    "gapps-image:tests.test_gapps_image"
-    "app-install:tests.test_app_install"
-    "scripts-contract:tests.test_scripts_contract"
-    "ui-control:tests.test_ui_control"
     "runtime-pool:tests.test_runtime_pool"
     "mobile-e2e:tests.test_mobile_e2e_scenario"
     "procedure-api:tests.test_procedure_api"
     "isolation:tests.test_isolation"
     "isolation-gate:tests.test_isolation_gate"
-    "real-app-smoke:tests.test_real_app_smoke"
     "user-volumes:tests.test_user_volumes"
     "user-volumes-real:tests.test_user_volumes_real"
     "oci-provider:tests.test_oci_compute_provider"
     "hibernate:tests.test_hibernate"
+)
+
+# pytest-style files (plain functions, no unittest.TestCase): unittest would
+# collect zero tests from them and report a false PASS, so they run under pytest.
+PYTEST_SUITES=(
+    "ingest-endpoints:tests/test_ingest_endpoints.py"
+    "tenant-isolation:tests/test_tenant_isolation.py"
 )
 
 SCRIPT_SUITES=(
@@ -98,6 +95,7 @@ while [[ $# -gt 0 ]]; do
             ;;
         --list)
             for entry in "${OFFLINE_SUITES[@]}"; do echo "  ${entry%%:*} (offline)"; done
+            for entry in "${PYTEST_SUITES[@]}"; do echo "  ${entry%%:*} (offline, pytest)"; done
             for entry in "${SCRIPT_SUITES[@]}"; do echo "  ${entry%%:*} (offline, script)"; done
             echo "  agent-api (live)"
             echo "  connectivity (live)"
@@ -154,6 +152,31 @@ run_python_suite() {
     fi
 }
 
+run_pytest_suite() {
+    local name="$1" path="$2"
+    local logfile="$REPORT_DIR/${name}.log"
+    log_info "suite ${name} (offline, pytest)"
+
+    if [[ "$COVERAGE" == "true" ]]; then
+        $COVERAGE_BIN run --append -m pytest -q "$path" >"$logfile" 2>&1
+    else
+        "$PYTHON" -m pytest -q "$path" >"$logfile" 2>&1
+    fi
+    local status=$?
+
+    if [[ $status -eq 0 ]]; then
+        local count
+        count="$(grep -oE '[0-9]+ passed' "$logfile" | tail -1 | awk '{print $1}')"
+        log_info "  PASS ${name} (${count:-?} tests)"
+        PASS=$((PASS + 1))
+    else
+        log_error "  FAIL ${name} — see ${logfile}"
+        tail -25 "$logfile" >&2
+        FAIL=$((FAIL + 1))
+        FAILED_SUITES+=("$name")
+    fi
+}
+
 run_script_suite() {
     local name="$1" path="$2"
     local logfile="$REPORT_DIR/${name}.log"
@@ -187,6 +210,12 @@ for entry in "${OFFLINE_SUITES[@]}"; do
     matches "$name" && run_python_suite "$name" "$target" "offline"
 done
 
+for entry in "${PYTEST_SUITES[@]}"; do
+    name="${entry%%:*}"
+    path="${entry#*:}"
+    matches "$name" && run_pytest_suite "$name" "$path"
+done
+
 for entry in "${SCRIPT_SUITES[@]}"; do
     name="${entry%%:*}"
     path="${entry#*:}"
@@ -194,55 +223,18 @@ for entry in "${SCRIPT_SUITES[@]}"; do
 done
 
 if [[ "$LIVE" == "true" ]]; then
-    if matches "agent-api"; then
-        log_info "suite agent-api (live -> $API_URL)"
-        if "$PYTHON" tests/test_agent_api.py --api-url "$API_URL" \
-                >"$REPORT_DIR/agent-api.log" 2>&1; then
-            log_info "  PASS agent-api"; PASS=$((PASS + 1))
-        else
-            log_error "  FAIL agent-api — see $REPORT_DIR/agent-api.log"
-            FAIL=$((FAIL + 1)); FAILED_SUITES+=("agent-api")
-        fi
-    fi
-    if matches "live"; then
-        log_info "suite live (CLOUD_PHONE_LIVE=1 -> $API_URL)"
-        if CLOUD_PHONE_LIVE=1 CLOUD_PHONE_API_URL="$API_URL" \
-                "$PYTHON" -m unittest tests.test_live $VERBOSE \
-                >"$REPORT_DIR/live.log" 2>&1; then
-            log_info "  PASS live"; PASS=$((PASS + 1))
-        else
-            log_error "  FAIL live — see $REPORT_DIR/live.log"
-            FAIL=$((FAIL + 1)); FAILED_SUITES+=("live")
-        fi
-    fi
-    if matches "real-apps"; then
-        log_info "suite real-apps (scripts/real-app-smoke.py -> $API_URL)"
-        if "$PYTHON" scripts/real-app-smoke.py --api-url "$API_URL" \
-                --out "$REPORT_DIR/real-app-smoke" >"$REPORT_DIR/real-apps.log" 2>&1; then
-            log_info "  PASS real-apps"; PASS=$((PASS + 1))
-        else
-            rc=$?
-            if [[ $rc -eq 77 ]]; then
-                log_warn "  SKIP real-apps (no usable phone at $API_URL)"
-            else
-                log_error "  FAIL real-apps — see $REPORT_DIR/real-apps.log"
-                FAIL=$((FAIL + 1)); FAILED_SUITES+=("real-apps")
-            fi
-        fi
-    fi
-else
-    log_info "skipping live suites (pass --live with a reachable Control API)"
+    log_warn "no live suites here: live phone suites live in the phone repos (redroid-cloud-phone, cuttlefish-cloud-phone)"
 fi
 
 COVERAGE_STATUS=0
 if [[ "$COVERAGE" == "true" ]]; then
     log_info "coverage report (fail-under=${FAIL_UNDER}%)"
     $COVERAGE_BIN report \
-        --include='api/*,orchestrator/*' \
+        --include='orchestrator/*' \
         --omit='*/test_*,*/venv/*,*/.venv/*' \
         --fail-under="$FAIL_UNDER" | tee "$REPORT_DIR/coverage.txt" >&2
     COVERAGE_STATUS=${PIPESTATUS[0]}
-    $COVERAGE_BIN html --include='api/*,orchestrator/*' \
+    $COVERAGE_BIN html --include='orchestrator/*' \
         -d "$REPORT_DIR/htmlcov" >/dev/null 2>&1 || true
     $COVERAGE_BIN xml -o "$REPORT_DIR/coverage.xml" >/dev/null 2>&1 || true
     if [[ $COVERAGE_STATUS -ne 0 ]]; then

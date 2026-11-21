@@ -1,17 +1,19 @@
 [Unit]
 Description=Cloud Phone Orchestrator (per-owner phone and browser leases, ticketed relay)
-Documentation=https://github.com/lehelkovach/redroid-cloud-phone/blob/master/docs/isolation.md
+Documentation=https://github.com/lehelkovach/oslo-orchestrator/blob/master/docs/isolation.md
 After=network-online.target docker.service
 Wants=network-online.target
 
 [Service]
 Type=simple
 # Installed by hand, deliberately: nothing enables or starts this unit for you.
+# The unit name and state directory keep their cloud-phone-* names so a host
+# that ran the orchestrator from redroid-cloud-phone keeps its state DB.
 #   sudo install -m 0644 systemd/cloud-phone-orchestrator.service /etc/systemd/system/
 #   sudo install -m 0600 -o root -g root /dev/null /etc/cloud-phone/orchestrator.env   # then fill it
 #   sudo systemctl daemon-reload && sudo systemctl enable --now cloud-phone-orchestrator
-WorkingDirectory=/opt/redroid-cloud-phone
-ExecStart=/opt/redroid-cloud-phone/venv/bin/python orchestrator/server.py
+WorkingDirectory=/opt/oslo-orchestrator
+ExecStart=/opt/oslo-orchestrator/venv/bin/python orchestrator/server.py
 Restart=on-failure
 RestartSec=5
 
@@ -33,6 +35,9 @@ Environment=ORCH_HOST=127.0.0.1
 Environment=ORCH_PORT=8090
 Environment=ORCH_STATE_DB=/var/lib/cloud-phone-orchestrator/state.sqlite3
 Environment=ORCH_PROFILE_ROOT=/var/lib/cloud-phone-orchestrator/profiles
+# Phone scripts (redroid-up.sh, deploy-from-golden.sh) come from a checkout of
+# redroid-cloud-phone. Only the redroid and oci deploy modes run them.
+Environment=ORCH_PHONE_SCRIPTS_DIR=/opt/redroid-cloud-phone/scripts
 
 NoNewPrivileges=true
 ProtectSystem=strict
