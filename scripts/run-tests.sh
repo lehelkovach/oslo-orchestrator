@@ -34,6 +34,7 @@ OFFLINE_SUITES=(
     "oci-provider:tests.test_oci_compute_provider"
     "hibernate:tests.test_hibernate"
     "orchestrator-ready:tests.test_orchestrator_ready"
+    "provider-interface:tests.test_provider_interface"
 )
 
 # pytest-style files (plain functions, no unittest.TestCase): unittest would

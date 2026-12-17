@@ -50,14 +50,10 @@ TERMINAL_STATES = {"TERMINATED", "TERMINATING"}
 _OWNER_TAG_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 
 
-class ProviderError(RuntimeError):
-    """A refused or failed provider call. `status` is the HTTP status to answer with."""
-
-    def __init__(self, code, message, status=502, **extra):
-        super().__init__(message)
-        self.code = code
-        self.status = status
-        self.extra = extra
+try:
+    from orchestrator.providers.base import PhoneProvider, ProviderError
+except ImportError:  # run as `python3 orchestrator/server.py`
+    from providers.base import PhoneProvider, ProviderError  # type: ignore
 
 
 def _env_int(env, name, default):
@@ -145,7 +141,9 @@ def _default_http_get(url, timeout):
     return resp.status_code, body
 
 
-class OciComputeProvider:
+class OciComputeProvider(PhoneProvider):
+    name = "oci"
+
     def __init__(self, config=None, sdk=None, clock=time.time, sleep=time.sleep, http_get=None):
         self.config = dict(config_from_env() if config is None else config)
         why = validate(self.config)
