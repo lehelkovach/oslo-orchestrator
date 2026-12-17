@@ -14,4 +14,12 @@
   by the old runner) now run in the gate. Smoke tests of phone scripts stay in
   redroid-cloud-phone.
 
+- Caught up with redroid-cloud-phone PR #29 (MOBILE-READY1, 2026-12-12), the
+  orchestrator half: hibernation always uses its own instance-principal client;
+  `scripts/install-orchestrator.sh` (installs to `/opt/oslo-orchestrator`, phone
+  files no longer copied), `scripts/ensure-api-token.sh`,
+  `config/hibernate.env.example`, the unit reads `/etc/cloud-phone/hibernate.env`;
+  `docs/deploy-oci.md` holds the orchestrator's OCI pages; tests in
+  `tests/test_orchestrator_ready.py`.
+
 History before the move: redroid-cloud-phone's `CHANGELOG.md`.

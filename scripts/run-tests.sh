@@ -33,6 +33,7 @@ OFFLINE_SUITES=(
     "user-volumes-real:tests.test_user_volumes_real"
     "oci-provider:tests.test_oci_compute_provider"
     "hibernate:tests.test_hibernate"
+    "orchestrator-ready:tests.test_orchestrator_ready"
 )
 
 # pytest-style files (plain functions, no unittest.TestCase): unittest would
