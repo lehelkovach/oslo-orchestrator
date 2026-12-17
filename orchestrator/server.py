@@ -545,12 +545,36 @@ def _hibernate_compute():
     return hib.default_compute_client()
 
 
+_hibernate_auth_warned = set()
+
+
+def _hibernate_http_get(url, timeout):
+    """The wake's health probe, sent the way every other call to a phone is.
+
+    A phone with API_TOKEN set answers /health 200 `status: "unauthorized"`
+    to a caller without the token, which the wake reads as "not healthy yet".
+    Without ORCH_CONTROL_API_TOKEN here, every wake of such a phone ended
+    `oci_unhealthy` after the timeout while the phone was up.
+    """
+    resp = requests.get(url, headers=_control_headers(), timeout=timeout)
+    try:
+        body = resp.json()
+    except ValueError:
+        body = None
+    if isinstance(body, dict) and body.get("status") == "unauthorized" and url not in _hibernate_auth_warned:
+        _hibernate_auth_warned.add(url)  # once per phone, not once per poll
+        logger.error("hibernate: a waking phone answers /health but refuses this orchestrator's token; "
+                     "ORCH_CONTROL_API_TOKEN must match API_TOKEN on the phone (the wake will time out)")
+    return resp.status_code, body
+
+
 def hibernator():
     global _hibernator
     with _hibernator_lock:
         if _hibernator is None:
             _hibernator = hib.Hibernator(records=_hibernate_records, busy=_hibernate_busy,
-                                         compute_factory=_hibernate_compute)
+                                         compute_factory=_hibernate_compute,
+                                         http_get=_hibernate_http_get)
         return _hibernator
 
 
