@@ -1259,8 +1259,11 @@ def _run_operation(op_id, payload):
             op["result"] = {"steps": redact(steps), "results": scrub(results, hidden), "instance": instance}
             op["updated_at"] = time.time()
         logger.info("Operation complete id=%s status=done", op_id)
-    except Exception as exc:
-        logger.exception("Operation failed")
+    except Exception as exc:  # noqa: BLE001 - whatever stopped the run, the record says so
+        # One line with the class. A traceback ends with the exception's message, which can repeat what the
+        # call sent (text where a key code belongs, the phone's URL); the record keeps the scrubbed message.
+        logger.error("Operation failed id=%s (%s); the reason is in its record, GET /operations/<id>",
+                     op_id, type(exc).__name__)
         with _ops_lock:
             op["status"] = "failed"
             op["error"] = scrub(str(exc), hidden)
@@ -1835,8 +1838,10 @@ def _run_procedure_operation(op_id, payload):
             op["status"] = "needs_approval"
             op["error"] = str(exc)
             op["updated_at"] = time.time()
-    except Exception as exc:
-        logger.exception("Procedure failed")
+    except Exception as exc:  # noqa: BLE001 - whatever stopped the run, the record says so
+        # One line with the class and no traceback, as for an operation above.
+        logger.error("Procedure failed id=%s (%s); the reason is in its record, GET /procedures/<id>",
+                     op_id, type(exc).__name__)
         with _ops_lock:
             op["status"] = "failed"
             op["error"] = str(exc)
