@@ -34,6 +34,7 @@ OFFLINE_SUITES=(
     "relay-at-rest:tests.test_relay_at_rest"
     "user-volumes:tests.test_user_volumes"
     "user-volumes-real:tests.test_user_volumes_real"
+    "saved-state:tests.test_saved_state"
     "oci-provider:tests.test_oci_compute_provider"
     "hibernate:tests.test_hibernate"
     "orchestrator-ready:tests.test_orchestrator_ready"

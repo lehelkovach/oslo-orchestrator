@@ -240,6 +240,86 @@ Not done, said plainly:
 - A compromised orchestrator host can read every open profile. Isolation here
   is between tenants of one trusted host, not against its operator.
 
+## Saved state: where an owner's data lives
+
+What an owner did on a phone (a sign-in, installed apps, their data) is Android's
+`/data`. Where that is kept, and so what "the same owner gets it back" and
+"nobody else sees it" rest on, depends on how the orchestrator starts phones:
+
+| How phones start | Where the owner's data is | The same owner, next lease | Another owner | Size limit | What deletes it |
+|---|---|---|---|---|---|
+| `mock` | Nowhere: a record that points at `ORCH_MOCK_API_URL`. Every record points at the same address, so mock mode isolates records, not data. | The same record | Another record, or `409` when the pool is full | None | `DELETE /instances/<id>` forgets the record |
+| `redroid`, `ORCH_PHONE_DATA=instance` (default) | The container's own Docker volume | The same container | Another container when the pool has room, else `409 phone not clean` | None: it grows on the host disk | `DELETE /instances/<id>` (`redroid-up.sh --down`) |
+| `redroid` or `mock`, `ORCH_PHONE_DATA=per_user` | The owner's encrypted volume ([below](#per-owner-volumes-phone-data-and-browser-profiles)) | Their volume is mounted as `/data`, on whichever phone is free | Their own volume, even on the phone the first owner just used | `ORCH_QUOTA_PHONE_GB` (8), the size of the image | `DELETE /volumes/<owner>/phone-data` with `{"confirm": "<owner>"}`, refused while leased |
+| `oci` (golden-image VMs) | The VM's boot volume | The same VM | Another VM when the pool has room, else `409 phone not clean` | The boot volume | `DELETE /instances/<id>` terminates the VM |
+| `ORCH_PHONE_PROVIDER=oci` | The VM's boot volume | The same VM | A newly launched VM within the caps, else `409 phone not clean` | The boot volume | `DELETE /instances/<id>` (terminates with the boot volume); the boot-time clean-up of orphans, see below |
+
+Rules that hold in every row:
+
+- **The owner comes back to their own data.** An idle phone that still holds the
+  owner's state is chosen before any other idle phone. The lease says
+  `"saved_state": "resumed"`; a lease that starts on nothing of the owner's says
+  `"new"`. This is what the orchestrator's records say (the owner's volume
+  existed, or the phone's last tenant was this owner and no reset was recorded
+  since); the orchestrator does not read the phone.
+- **Another owner never gets that data.** A phone that carries another tenant's
+  state is skipped; without a clean or new one the answer is
+  `409 phone not clean`, which names nobody. The raw `POST /instances/<id>/lease`
+  makes the same refusal. Recording a reset clears it (`record_reset` in
+  `server.py`), and the only code that records one is the switch of `/data` to
+  another owner's volume under `per_user`. With per-instance data there is no
+  wipe: delete the instance and let a new one be provisioned.
+- **Nothing deletes saved state on release, expiry or the kill switch.** Release
+  and expiry stop the container (per-user volumes) and close the volume; the
+  kill switch only ends tickets and streams. Deleting a phone
+  (`DELETE /instances/<id>`) releases the session on it and closes its owner's
+  volume, which stays. Deleting a volume is its own confirmed call.
+
+### A new phone must not bring anybody's Google account
+
+Phones for several owners start from one image: a golden image, the image named
+by `ORCH_OCI_IMAGE_ID`, a container image. If that image was made from a phone
+with a Google account signed in, every phone started from it has that account.
+The image is made in the phone repository or by an operator
+([deploy-oci.md](deploy-oci.md)), where this orchestrator cannot look, so it
+checks at the other end: before a phone it started in `redroid` or `oci` mode or
+through the OCI provider goes to an owner who has nothing on it (a new phone, or
+one reset since its last tenant), it asks the phone's
+`GET /apps/play/status`, which reports whether a Google account is signed in,
+never which. Signed in, or no usable answer: `409 phone not clean`, no lease,
+nothing recorded for that owner, and an ERROR line that says what to do (rebuild
+the image from a phone with no account, then delete the instance). The phone is
+not terminated. The answer of a clean phone is kept on its record as
+`image_check: {at, google_account: false, gapps_ready}`.
+
+- An owner returning to their own phone is not asked: their own sign-in is
+  supposed to be there.
+- A phone on a hibernated host is started first (`503 waking`, no lease) and
+  asked on the caller's retry.
+- Not asked: mock records (also when `ORCH_MOCK_API_URL` points at a real phone),
+  camera phones, and phones on a per-owner volume (the image's `/data` is not
+  used).
+- `ORCH_IMAGE_ACCOUNT_GUARD=off` (also `0`, `false`, `no`) turns it off, for a
+  host that serves one owner whose image deliberately carries their sign-in, or
+  for phones whose Control API has no `/apps/play/status`. Any other value
+  leaves it on.
+- The check knows about Google accounts only. Sign-ins inside other apps, and
+  files left in an image, are not looked for.
+- It rests on the tenancy record. Without `ORCH_STATE_DB` a restart forgets who
+  a phone belongs to, and the owner's own signed-in phone is then refused like
+  any other phone that arrives with an account.
+
+Not built, said plainly:
+
+- No size limit per owner outside `per_user` volumes, and none at all for
+  `ORCH_PHONE_PROVIDER=oci`, which cannot be combined with `per_user`.
+- With `ORCH_PHONE_PROVIDER=oci`, a phone the restarted orchestrator does not
+  know (no `ORCH_STATE_DB`, or a lost one) and that is older than
+  `ORCH_OCI_ORPHAN_TTL` is terminated at start-up with its boot volume, and its
+  owner's data with it. That clean-up is a cost guard; set `ORCH_STATE_DB`.
+- `POST /operations` and `POST /procedures` pick an idle phone, or the one named
+  by `instance_id`, without an owner, a lease or the tenancy check.
+
 ## Per-owner volumes: phone /data and browser profiles
 
 Off by default. Two flags move each owner's storage onto volumes that belong
@@ -373,6 +453,15 @@ the volume. Camera (Cuttlefish) leases are unchanged.
 two-owner gate through a live orchestrator in mock mode, a real-process
 restart, an optional real-Chromium check, and a negative control that proves
 the detector fires on a shared browser). Both run in `./scripts/run-tests.sh`.
+
+Saved state: `tests/test_saved_state.py` (suite `saved-state`): the same owner
+finds a marker again after a release and a new lease, another owner does not and
+sees no trace of the first, `phone not clean` until a reset, the Google-account
+check on new phones, the size limit, and that release, expiry, the kill switch,
+a restart and deleting a phone delete no volume. Per-owner volumes against the
+fake host (which keeps a file table per image), local Redroid with a recorded
+`redroid-up.sh`, the OCI provider against the fake OCI client. No real phone,
+image or cloud volume.
 
 Per-owner volumes: `tests/test_user_volumes.py` (command sequences, keys,
 paths, quotas, host guard, alerts and the server wiring, against a fake host
