@@ -1125,6 +1125,9 @@ def _run_refusal(kind, payload):
     The log line names the caller's own owner token and the code, never the
     instance or lease that was named.
     """
+    for field in ("owner_user_id", "owner", "user_id", "instance_id", "lease_id"):
+        if not isinstance(payload.get(field), (str, int, type(None))):
+            return jsonify({"error": f"{field} must be a string"}), 400
     owner = _owner_named(payload)
     if not (owner or payload.get("instance_id") or payload.get("lease_id")):
         return None

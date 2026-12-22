@@ -335,6 +335,15 @@ class TheOwnersOwnCall(Case):
                          "B names a phone leased to somebody else with the raw route")
             self.refused(name, {"instance_id": inst["id"]}, NOT_FOUND, "no owner, a raw-leased phone named")
 
+    def test_an_owner_instance_or_lease_that_is_not_a_string_is_a_400(self):
+        for name in RUNS:
+            for field in ("owner_user_id", "owner", "user_id", "instance_id", "lease_id"):
+                for value in ({"owner_user_id": OWNER_A}, [OWNER_A]):
+                    r, _ = self.run_as(name, **{field: value})
+                    self.assertEqual((r.status_code, r.json()), (400, {"error": f"{field} must be a string"}), name)
+        self.assertEqual(orch._ops, {})
+        self.assertEqual(self.calls, [])
+
     def test_a_lease_that_ended_before_the_run_started_is_not_used(self):
         # The answer to the POST is given before a queued run starts; the run looks again.
         for runner, body in ((orch._run_operation, RUNS["operation, steps"][1]),

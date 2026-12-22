@@ -89,6 +89,16 @@ Without `sync`, the call returns `202` with a `procedure_id`; poll
 `GET /procedures/<id>`. Use `POST /procedures/validate` to check a procedure
 without running it.
 
+The call above names no owner, so it runs on a phone that is nobody's: an
+idle one that is not leased and carries no owner's state, else a new one. To
+run on the phone an owner has leased, add `"owner_user_id": "<owner>"`
+(and, to be explicit, the session's `instance_id` or `lease_id`), and read the
+record with `GET /procedures/<id>?owner_user_id=<owner>`. A phone that is
+leased to somebody else, or still carries somebody else's state, is answered
+`404 phone_not_found`, like one that does not exist; an owner with no lease
+gets `409 no_lease`. The rule is in
+[isolation.md](isolation.md#operations-and-procedures-whose-phone-a-run-may-use).
+
 If the request has no `steps`, but has `app_package` (or `url`) and `login`,
 the orchestrator builds a login procedure: open, type the username, move to
 the password field (Tab, or `tap_label` on `login.password_label`), type the
