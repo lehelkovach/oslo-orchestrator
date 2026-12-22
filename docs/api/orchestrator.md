@@ -356,8 +356,8 @@ host_free_gb, host_uncommitted_gb, min_free_gb}` (no owners, no key material).
 | Route | Notes |
 |---|---|
 | `WS /relay/cdp/<lease_id>` | DevTools of the ticket's browser. Close codes: 4401 ticket, 4410 killed, 4502 browser gone. Over the rate limit a command gets `{"id": n, "error": {"code": -32000, "message": "rate limited by orchestrator relay"}}`. |
-| `GET/POST/PUT/DELETE /relay/phone/<path>` | Control API of the ticket's phone; `429` over the limit; `config` and `..` refused. |
-| `WS /relay/phone/stream` | Screen frames `{"type": "frame", "seq": n, "frame": {...}}` out; input events in. |
+| `GET/POST/PUT/DELETE /relay/phone/<path>` | Control API of the ticket's phone; `429` over the rate limit; `config`, `..` and `://` in the path refused (`403 path_denied`). A `POST`/`PUT` body is forwarded: JSON parsed and re-sent as JSON; any other body (an app file as `multipart/form-data` to `adb/install`, `application/octet-stream`) byte for byte with the caller's `Content-Type`. A body over `ORCH_RELAY_MAX_BODY_MB` (default 256) is `413 body_too_large` with `limit_bytes` and is not forwarded. No other caller header is forwarded. |
+| `WS /relay/phone/stream` | Screen frames `{"type": "frame", "seq": n, "frame": {...}}` out; input events in: `{type, x, y, x1, y1, x2, y2, text, keycode, duration}` go to the phone's `POST /device/input`, any other field is dropped. A swipe is `{type: "swipe", x1, y1, x2, y2, duration}`. |
 
 With `ORCH_REQUIRE_TICKETS=1` the older `/phones/<instance_id>/*` routes
 answer `403 tickets_required`.

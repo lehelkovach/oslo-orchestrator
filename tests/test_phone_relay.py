@@ -34,7 +34,7 @@ import sys
 import tempfile
 import time
 import unittest
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlparse
 
 import requests
 import simple_websocket
@@ -248,7 +248,7 @@ class RelayBodies(PhoneRelayCase):
         call = self.calls_to("/adb/push-raw")[0]
         self.assertEqual((call["method"], call["raw"], call["content_type"]),
                          ("PUT", blob, "application/octet-stream"))
-        self.assertEqual(call["query"], "path=/sdcard/fake.bin")
+        self.assertEqual(parse_qsl(call["query"]), [("path", "/sdcard/fake.bin")])
 
     def test_chunked_upload_without_a_length_reaches_the_phone(self):
         parts = [b"a" * 700, b"b" * 700, b"c" * 5]
