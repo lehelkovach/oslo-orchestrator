@@ -50,6 +50,10 @@ _SECRET_KEYS = {
     "authorization", "secret", "api_key",
 }
 
+# Keys whose value is what a person typed or copied on a phone (a password as
+# often as not). Logged as a length, never as the value.
+_TYPED_KEYS = {"text", "clipboard"}
+
 _RING = deque(maxlen=int(os.environ.get("LOG_RING_SIZE", "4000")))
 _RING_LOCK = threading.Lock()
 
@@ -80,13 +84,19 @@ def _timestamp(created):
 
 
 def redact(value):
-    """Drop secrets from verbose log payloads. Never print passwords or tokens."""
+    """Drop secrets from verbose log payloads. Never print passwords, tokens or typed text.
+
+    Typed text (`text`, `clipboard`) keeps its length, so a line
+    still says what kind of event it was: `{'type': 'text', 'text': '<12 chars>'}`.
+    """
     if isinstance(value, dict):
         out = {}
         for key, item in value.items():
             lowered = str(key).lower()
             if lowered in _SECRET_KEYS or "password" in lowered:
                 out[key] = "***"
+            elif lowered in _TYPED_KEYS and item is not None:
+                out[key] = f"<{len(str(item))} chars>"
             else:
                 out[key] = redact(item)
         return out

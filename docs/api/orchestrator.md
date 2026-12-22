@@ -187,7 +187,16 @@ failed wake is answered once with its own code: `oci_capacity` (503),
 These forward to the instance's Control API with `ORCH_CONTROL_API_TOKEN` and
 the instance's ADB serial in `X-Cloud-Phone-Adb`. They return the Control
 API's JSON. `404` if the instance is unknown. If the Control API answers
-with an error status, the orchestrator answers `500`.
+with an error status, the orchestrator answers `500`. If it answers with a
+redirect (`301`, `302`, `303`, `307`, `308` with a `Location`), the redirect is
+not followed and the orchestrator answers `502 {"code": "upstream_redirect"}`.
+
+Each call to a phone waits `ORCH_API_TIMEOUT` seconds (default 30). The
+Control API's install routes (`POST adb/install`, `POST apps/install`,
+`POST apps/play/install`) answer only when the install is over, so they wait
+`ORCH_INSTALL_TIMEOUT` seconds instead (default 660: the Control API gives
+`adb install` 120 s, `apps/install` 300 s after its downloads and a waited
+Play install 600 s). Connecting to the phone still gets `ORCH_API_TIMEOUT`.
 
 | Method and path | Control API call |
 |---|---|
@@ -259,7 +268,9 @@ A procedure record:
 
 `GET /logs?type=ORC,CMD&n=200` returns the orchestrator's own recent log
 lines, in the same format as the Control API's `/logs`. Unlike the Control
-API, this endpoint requires the token.
+API, this endpoint requires the token. Text typed on a phone is logged as its
+length (`'text': '<12 chars>'`), never as the text: see
+[logging.md](../logging.md).
 
 ## Browsers, tickets and the relay
 
@@ -356,7 +367,7 @@ host_free_gb, host_uncommitted_gb, min_free_gb}` (no owners, no key material).
 | Route | Notes |
 |---|---|
 | `WS /relay/cdp/<lease_id>` | DevTools of the ticket's browser. Close codes: 4401 ticket, 4410 killed, 4502 browser gone. Over the rate limit a command gets `{"id": n, "error": {"code": -32000, "message": "rate limited by orchestrator relay"}}`. |
-| `GET/POST/PUT/DELETE /relay/phone/<path>` | Control API of the ticket's phone; `429` over the rate limit; `config`, `..` and `://` in the path refused (`403 path_denied`). A `POST`/`PUT` body is forwarded: JSON parsed and re-sent as JSON; any other body (an app file as `multipart/form-data` to `adb/install`, `application/octet-stream`) byte for byte with the caller's `Content-Type`. A body over `ORCH_RELAY_MAX_BODY_MB` (default 256) is `413 body_too_large` with `limit_bytes` and is not forwarded. No other caller header is forwarded. |
+| `GET/POST/PUT/DELETE /relay/phone/<path>` | Control API of the ticket's phone; `429` over the rate limit; `config`, `..` and `://` in the path refused (`403 path_denied`). A `POST`/`PUT` body is forwarded: JSON parsed and re-sent as JSON; any other body (an app file as `multipart/form-data` to `adb/install`, `application/octet-stream`) byte for byte with the caller's `Content-Type`. A body over `ORCH_RELAY_MAX_BODY_MB` (default 256) is `413 body_too_large` with `limit_bytes` and is not forwarded. No other caller header is forwarded. A redirect from the phone is not followed: `502 upstream_redirect`. A phone that does not answer in `ORCH_API_TIMEOUT` is `502 upstream_unreachable`; the install routes (`POST adb/install`, `apps/install`, `apps/play/install`) wait `ORCH_INSTALL_TIMEOUT` and then answer `504 upstream_timeout` with `timeout_seconds` and an `error` saying the phone may still be installing (check its app list before sending the install again). |
 | `WS /relay/phone/stream` | Screen frames `{"type": "frame", "seq": n, "frame": {...}}` out; input events in: `{type, x, y, x1, y1, x2, y2, text, keycode, duration}` go to the phone's `POST /device/input`, any other field is dropped. A swipe is `{type: "swipe", x1, y1, x2, y2, duration}`. |
 
 With `ORCH_REQUIRE_TICKETS=1` the older `/phones/<instance_id>/*` routes

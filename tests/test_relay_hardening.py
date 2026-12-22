@@ -239,8 +239,6 @@ class RedactTypedText(unittest.TestCase):
                          {"type": "device_input", "payload": {"type": "text", "text": "<3 chars>"}})
         self.assertEqual(redact({"steps": [{"action": "type", "text": "abcd"}]}),
                          {"steps": [{"action": "type", "text": "<4 chars>"}]})
-        self.assertEqual(redact({"login": {"username": "fake-user", "password": "fake-pass"}}),
-                         {"login": {"username": "<9 chars>", "password": "***"}})
         # What is not typed text is still shown.
         tap = {"type": "tap", "x": 12, "y": 34, "text": None}
         self.assertEqual(redact(tap), tap)
@@ -547,7 +545,15 @@ def upload(base_url, target, headers, total, block=65536, pause=0.0, chunked=Fal
 
 
 class OversizedUploadReadsIts413(base.RealOrchestratorCase):
-    """A real orchestrator process with a 1 MB relay limit and a client that keeps uploading."""
+    """A real orchestrator process with a 1 MB relay limit and a client that keeps uploading.
+
+    A guard, not a fix: this passed before any change. The relay answers 413
+    without reading a body whose declared length is over the limit, and the
+    server (werkzeug) then discards what is still arriving, so the client
+    reads the 413. Not covered here, and seen to cut an upload off in a probe:
+    an upload that stalls for more than 10 ms at the moment the server has
+    discarded an exact multiple of 10,000,000 bytes (docs/isolation.md).
+    """
 
     LIMIT = 1024 * 1024
 

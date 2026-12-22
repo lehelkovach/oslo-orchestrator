@@ -123,6 +123,13 @@ ORCH_API_TOKEN = os.environ.get("ORCH_API_TOKEN", "")
 # different token" — the mismatch just showed up as 401s mid-run.
 ORCH_CONTROL_API_TOKEN = os.environ.get("ORCH_CONTROL_API_TOKEN", "") or ORCH_API_TOKEN
 ORCH_API_TIMEOUT = int(os.environ.get("ORCH_API_TIMEOUT", "30"))
+# The Control API's install routes answer only when the install is over: it
+# gives `adb install` 120 s, /apps/install 300 s (APP_INSTALL_TIMEOUT) after
+# its downloads, and a waited Play install 600 s (PLAY_INSTALL_TIMEOUT). The
+# default is the longest of those plus a margin. Connecting still gets
+# ORCH_API_TIMEOUT.
+ORCH_INSTALL_TIMEOUT = float(os.environ.get("ORCH_INSTALL_TIMEOUT", "660"))
+_INSTALL_ROUTES = ("adb/install", "apps/install", "apps/play/install")
 ORCH_INSTANCE_NAME_PREFIX = os.environ.get("ORCH_INSTANCE_NAME_PREFIX", "orchestrated-phone")
 ORCH_GOLDEN_IMAGE_ID = os.environ.get("GOLDEN_IMAGE_ID", "")
 ORCH_REDROID_GOLDEN_IMAGE_ID = os.environ.get(
@@ -409,7 +416,52 @@ class ControlAuthError(RuntimeError):
     """
 
 
+class ControlRedirectError(RuntimeError):
+    """A phone's Control API (or a step driver) answered with a redirect.
+
+    Never followed: a redirect would move a call, with its body and the
+    `X-Cloud-Phone-Adb` header, to an address the answering phone chose.
+    """
+
+
+class ControlInstallTimeout(RuntimeError):
+    """An install route did not answer within ORCH_INSTALL_TIMEOUT. The phone may still be installing."""
+
+
+_redirect_reported = set()
+
+
+def _refuse_redirect(resp, url):
+    """Raise when `resp` (fetched with allow_redirects=False) is a redirect."""
+    if not resp.is_redirect:
+        return
+    parts = urlparse(url)
+    where = f"{parts.scheme}://{parts.netloc}"
+    # ERROR once per address, then DEBUG: an open stream asks for a frame several times a second.
+    level = _logging.DEBUG if where in _redirect_reported else _logging.ERROR
+    _redirect_reported.add(where)
+    logger.log(level, "Control API at %s answered %s with a redirect on %s; not followed. Check the phone's "
+               "API URL in its instance record and anything that sits in front of it",
+               where, resp.status_code, parts.path)
+    raise ControlRedirectError(
+        f"Control API answered {resp.status_code} with a redirect at {where}{parts.path}; "
+        "the orchestrator does not follow redirects"
+    )
+
+
+def _is_install_call(method, path):
+    return method == "POST" and path.strip("/") in _INSTALL_ROUTES
+
+
+def _control_timeout(method, path):
+    """What `requests` gets as `timeout` for one Control API call: (connect, read) for an install."""
+    if _is_install_call(method, path):
+        return (ORCH_API_TIMEOUT, ORCH_INSTALL_TIMEOUT)
+    return ORCH_API_TIMEOUT
+
+
 def _raise_for_control_status(resp, url):
+    _refuse_redirect(resp, url)
     if resp.status_code in (401, 403):
         raise ControlAuthError(
             f"Control API rejected the orchestrator token ({resp.status_code}) at {url} — "
@@ -421,9 +473,18 @@ def _raise_for_control_status(resp, url):
 def _control_post(api_url: str, path: str, payload=None, instance=None):
     url = f"{api_url}{path}"
     logger.info("Control POST %s payload=%s", url, redact(payload))
-    resp = requests.post(
-        url, json=payload, headers=_control_headers(instance), timeout=ORCH_API_TIMEOUT
-    )
+    try:
+        resp = requests.post(
+            url, json=payload, headers=_control_headers(instance), timeout=_control_timeout("POST", path),
+            allow_redirects=False,
+        )
+    except requests.exceptions.ReadTimeout as exc:
+        if not _is_install_call("POST", path):
+            raise
+        raise ControlInstallTimeout(
+            f"{url} did not answer within {ORCH_INSTALL_TIMEOUT:g} s (ORCH_INSTALL_TIMEOUT); the phone may still "
+            "be installing: check its app list before sending the install again"
+        ) from exc
     _raise_for_control_status(resp, url)
     return resp.json()
 
@@ -431,7 +492,8 @@ def _control_post(api_url: str, path: str, payload=None, instance=None):
 def _control_get(api_url: str, path: str, instance=None):
     url = f"{api_url}{path}"
     logger.info("Control GET %s", url)
-    resp = requests.get(url, headers=_control_headers(instance), timeout=ORCH_API_TIMEOUT)
+    resp = requests.get(url, headers=_control_headers(instance), timeout=ORCH_API_TIMEOUT,
+                        allow_redirects=False)
     _raise_for_control_status(resp, url)
     return resp.json()
 
@@ -559,7 +621,7 @@ def _hibernate_http_get(url, timeout):
     Without ORCH_CONTROL_API_TOKEN here, every wake of such a phone ended
     `oci_unhealthy` after the timeout while the phone was up.
     """
-    resp = requests.get(url, headers=_control_headers(), timeout=timeout)
+    resp = requests.get(url, headers=_control_headers(), timeout=timeout, allow_redirects=False)
     try:
         body = resp.json()
     except ValueError:
@@ -938,7 +1000,7 @@ def _build_login_steps(payload):
         steps.append({"action": "tap", "x": submit_tap["x"], "y": submit_tap["y"]})
     else:
         steps.append({"action": "key", "keycode": 66})
-    logger.info("Built login steps for package=%s steps=%s", app_package, steps)
+    logger.info("Built login steps for package=%s steps=%s", app_package, redact(steps))
     return steps
 
 
@@ -951,7 +1013,9 @@ def _run_operation(op_id, payload):
         op["updated_at"] = time.time()
 
     try:
-        logger.info("Operation started id=%s payload=%s", op_id, payload)
+        # Without the login block: it is what gets typed. The steps built from it are logged with lengths.
+        logger.info("Operation started id=%s payload=%s", op_id,
+                    redact({k: v for k, v in payload.items() if k != "login"}))
         instance = _get_or_create_instance(
             payload.get("instance_id"),
             purpose=payload.get("purpose"),
@@ -1124,6 +1188,13 @@ def _require_instance(instance_id):
         if gate is not None:
             return None, gate
     return inst, None
+
+
+@app.errorhandler(ControlRedirectError)
+def _control_redirect_refused(exc):
+    """A redirect from a phone on any route that calls it (already logged where it was refused)."""
+    return jsonify({"error": "the phone answered with a redirect; the orchestrator does not follow redirects",
+                    "code": "upstream_redirect"}), 502
 
 
 @app.route("/phones/<instance_id>/status", methods=["GET"])
@@ -1299,12 +1370,15 @@ def _control_get_for_instance(path, instance=None):
 def _remote_driver(base_url, surface):
     """POST the canonical step to an agent-side driver and return its JSON."""
     def drive(action, step):
+        url = f"{base_url.rstrip('/')}/{surface}/step"
         resp = requests.post(
-            f"{base_url.rstrip('/')}/{surface}/step",
+            url,
             json={"action": action, "step": step},
             headers=_control_headers(),
             timeout=ORCH_API_TIMEOUT,
+            allow_redirects=False,
         )
+        _refuse_redirect(resp, url)
         resp.raise_for_status()
         return resp.json()
     return drive
@@ -2646,14 +2720,32 @@ def relay_phone(sub):
             logger.debug("Relay body lease=%s verb=%s bytes=%d", record["lease_id"], verb, len(raw))
     t0 = time.perf_counter()
     ok = False
+    install = _is_install_call(request.method, sub)
     try:
         resp = requests.request(request.method, f"{inst['api_url']}/{sub}", params=params, json=body,
-                                data=raw or None, headers=headers, timeout=ORCH_API_TIMEOUT)
-        ok = resp.status_code < 400
-        out = Response(resp.content, status=resp.status_code,
-                       content_type=resp.headers.get("Content-Type", "application/json"))
-    except requests.RequestException:
-        out = (jsonify({"error": "phone unreachable", "code": "upstream_unreachable"}), 502)
+                                data=raw or None, headers=headers, timeout=_control_timeout(request.method, sub),
+                                allow_redirects=False)
+        if resp.is_redirect:
+            # Never followed: it would send this call, and X-Cloud-Phone-Adb, wherever the phone said.
+            logger.error("Relay refused a redirect from the phone lease=%s verb=%s status=%d; not followed. "
+                         "Check the phone's API URL in its instance record and anything that sits in front of it",
+                         record["lease_id"], verb, resp.status_code)
+            out = (jsonify({"error": "the phone answered with a redirect; the relay does not follow redirects",
+                            "code": "upstream_redirect"}), 502)
+        else:
+            ok = resp.status_code < 400
+            out = Response(resp.content, status=resp.status_code,
+                           content_type=resp.headers.get("Content-Type", "application/json"))
+    except requests.RequestException as exc:
+        if install and isinstance(exc, requests.exceptions.ReadTimeout):
+            logger.error("Relay install call timed out lease=%s verb=%s after %gs (ORCH_INSTALL_TIMEOUT); the phone "
+                         "may still be installing. Check its app list before sending the install again, or raise "
+                         "the timeout", record["lease_id"], verb, ORCH_INSTALL_TIMEOUT)
+            out = (jsonify({"error": f"the phone did not answer within {ORCH_INSTALL_TIMEOUT:g} s; it may still be "
+                                     "installing: check its app list before sending the install again",
+                            "code": "upstream_timeout", "timeout_seconds": ORCH_INSTALL_TIMEOUT}), 504)
+        else:
+            out = (jsonify({"error": "phone unreachable", "code": "upstream_unreachable"}), 502)
     _audit.record(owner=record["owner_token"], lease=record["lease_id"], kind="phone", verb=verb,
                   ms=(time.perf_counter() - t0) * 1000.0, ok=ok)
     return out
