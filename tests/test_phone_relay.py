@@ -532,7 +532,9 @@ def _free_port():
         return s.getsockname()[1]
 
 
-class SecretsStayOutOfTheLogs(unittest.TestCase):
+class RealOrchestratorCase(unittest.TestCase):
+    """A real `orchestrator/server.py` process in mock mode at DEBUG, its output captured to a file."""
+
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="orch-logs-")
         self.stub_app, self.calls = stub_control_app()
@@ -550,7 +552,7 @@ class SecretsStayOutOfTheLogs(unittest.TestCase):
         self.stub.close()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def start(self):
+    def start(self, extra_env=None):
         env = {k: v for k, v in os.environ.items() if not k.startswith("ORCH_")}
         port = _free_port()
         env.update({
@@ -561,6 +563,7 @@ class SecretsStayOutOfTheLogs(unittest.TestCase):
             "ORCH_PROFILE_ROOT": os.path.join(self.tmp, "profiles"),
             "ORCH_LOG_LEVEL": "DEBUG", "LOG_LEVEL": "DEBUG", "CLOUD_PHONE_VERBOSE": "1",
             "LOG_FORMAT": "text", "PYTHONUNBUFFERED": "1",
+            **(extra_env or {}),
         })
         self.out = open(self.log_path, "wb")
         self.addCleanup(self.out.close)
@@ -577,6 +580,16 @@ class SecretsStayOutOfTheLogs(unittest.TestCase):
                 break
         self.fail("orchestrator did not start")
 
+    def stop_and_read_output(self):
+        """Stop the process and return everything it printed (stdout and stderr)."""
+        self.proc.terminate()
+        self.proc.wait(timeout=10)
+        self.out.flush()
+        with open(self.log_path, "r", encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+
+
+class SecretsStayOutOfTheLogs(RealOrchestratorCase):
     def test_bearer_and_tickets_never_reach_stdout_stderr_or_the_log_route(self):
         base = self.start()
         auth = {"Authorization": f"Bearer {FAKE_ORCH_TOKEN}"}
@@ -629,11 +642,7 @@ class SecretsStayOutOfTheLogs(unittest.TestCase):
 
         served = requests.get(base + "/logs?n=4000", headers=auth, timeout=5)
         self.assertEqual(served.status_code, 200, served.text)
-        self.proc.terminate()
-        self.proc.wait(timeout=10)
-        self.out.flush()
-        with open(self.log_path, "r", encoding="utf-8", errors="replace") as fh:
-            printed = fh.read()
+        printed = self.stop_and_read_output()
 
         # The capture is not empty: the calls above are in it.
         self.assertIn("/relay/phone/health", printed)

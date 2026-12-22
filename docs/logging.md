@@ -16,6 +16,10 @@ to DEBUG so ADB argv, Appium W3C payloads, and VNC frame ticks all show up.
 
 Values under keys such as `password`, `token`, `authorization`, `secret` and
 `api_key` are replaced with `***` when a payload is logged through `redact()`.
+What a person typed or copied on a phone (keys `text`, `clipboard`) is logged
+as its length, so the line still names the event:
+`Control POST …/device/input payload={'type': 'text', 'text': '<12 chars>'}`.
+Key codes, coordinates and shell commands are logged as sent.
 Not every log call uses it; see [SECURITY.md](https://github.com/lehelkovach/redroid-cloud-phone/blob/master/SECURITY.md).
 
 ## Labels

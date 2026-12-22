@@ -171,7 +171,7 @@ def _describe(exc):
 def _default_http_get(url, timeout):
     import requests  # local: tests replace this seam
 
-    resp = requests.get(url, timeout=timeout)
+    resp = requests.get(url, timeout=timeout, allow_redirects=False)  # a redirect is not a healthy phone
     try:
         body = resp.json()
     except ValueError:

@@ -50,7 +50,7 @@ A ticket (`ort_…`) is a short-lived bearer bound to one owner and one lease.
 | Route | For | Notes |
 |---|---|---|
 | `WS /relay/cdp/<lease_id>` | the owner's browser (DevTools) | Playwright `connectOverCDP(url, {headers: {"X-Orch-Ticket": t}})`. The Watch screencast travels on this socket. The path's lease must equal the ticket's. |
-| `GET/POST/PUT/DELETE /relay/phone/<path>` | the owner's phone Control API | `<path>` is the Control API path (`device/input`, `device/screenshot/base64`, `ui/command`, `adb/install`, …). `config`, `..` and `://` are refused. JSON bodies and file uploads (`multipart/form-data`, raw bytes) are forwarded, up to `ORCH_RELAY_MAX_BODY_MB` (default 256; `413 body_too_large` above it). |
+| `GET/POST/PUT/DELETE /relay/phone/<path>` | the owner's phone Control API | `<path>` is the Control API path (`device/input`, `device/screenshot/base64`, `ui/command`, `adb/install`, …). `config`, `..` and `://` are refused. JSON bodies and file uploads (`multipart/form-data`, raw bytes) are forwarded, up to `ORCH_RELAY_MAX_BODY_MB` (default 256; `413 body_too_large` above it). A redirect from the phone is refused (`502 upstream_redirect`). Install routes wait `ORCH_INSTALL_TIMEOUT`, every other call `ORCH_API_TIMEOUT`. |
 | `WS /relay/phone/stream` | the phone's screen and input (Watch / take-over) | Frames out at `ORCH_PHONE_FPS`; `{type, x, y, x1, y1, x2, y2, text, keycode, duration}` input events in, nothing else. |
 
 On every message the relay checks the ticket is live and the lease is still
@@ -71,7 +71,28 @@ The container is resolved from the ticket only. An `instance_id`, `api_url`,
 caller's headers are never forwarded, with one exception: the `Content-Type`
 of a body that is not JSON, which the phone needs to read an uploaded file.
 The relay holds a forwarded body in memory, so `ORCH_RELAY_MAX_BODY_MB` is
-also the most memory one upload can take.
+also the most memory one upload can take. A body whose declared length is
+over the limit is answered `413` without being read by the relay; the server
+then reads and discards what the client is still sending, so a client in the
+middle of an upload reads the `413` instead of a connection reset. That
+discarding is the development server's (werkzeug), not the relay's: it gives
+up when nothing arrives for 10 ms at the moment it has discarded an exact
+multiple of 10,000,000 bytes, and an upload that stalls there is cut off.
+
+The orchestrator never follows a redirect answered by a phone. A `301`, `302`,
+`303`, `307` or `308` with a `Location` would move the call, its body and the
+`X-Cloud-Phone-Adb` header to an address the phone chose, or to a path the
+relay refuses (`config`). On `/relay/phone/*` the caller gets
+`502 {"code": "upstream_redirect"}` and the audit line says `ok=false`; a
+stream frame becomes `{"error": "frame unavailable"}` and stream input is
+audited `ok=false`; the `/phones/<id>/*` routes answer the same `502`. The
+health waits (wake from hibernation, OCI provisioning) read a redirect as "not
+healthy". The refusal and the log name the status, never the `Location`.
+
+Text typed on a phone is never written to the log. The take-over stream, the
+`/phones/<id>/*` routes, operations and procedures log an input event as its
+type and the length of its text (`'text': '<12 chars>'`); `/relay/phone/*`
+logs no body at all. See [logging.md](logging.md).
 
 ### Containers accept the orchestrator only
 
