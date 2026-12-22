@@ -24,11 +24,13 @@ fake tokens, fake typed text, loopback servers only.
 
 import copy
 import json
+import re
 import time
 import unittest
 import uuid
 
 import requests
+from flask import jsonify, request
 
 from orchestrator import browser_pool as bp
 from orchestrator import server as orch
@@ -42,6 +44,8 @@ OWNER_B = "contoso-labs"
 FAKE_USER = "fake-user-cpl1d"
 FAKE_PASS = "fake-pass-cpl1d-9d1c"
 FAKE_TYPED = "fake-typed-cpl1d-41b7"
+FAKE_KEY = "fake-typed-key-cpl1d-77e0"        # text sent where a key code belongs
+FAKE_ACTION = "fake-typed-action-cpl1d-c2f9"  # text sent where an action belongs
 AUTH = {"Authorization": f"Bearer {FAKE_ORCH_TOKEN}"}
 
 LOGIN = {"app_package": "com.fake.app", "login": {"username": FAKE_USER, "password": FAKE_PASS}}
@@ -470,6 +474,53 @@ class ACallerThatNamesNoOwner(Case):
         pb = self.lease(OWNER_B)
         self.assertEqual(pb["session"]["instance_id"], used["id"])
         self.assertEqual(pb["session"]["saved_state"], "new")
+
+
+# ---------------------------------------------------------------------------
+# 7. A run that fails is one ERROR line
+# ---------------------------------------------------------------------------
+
+class AFailedRunIsOneErrorLine(base.RealOrchestratorCase):
+    """`logger.exception` printed a traceback whose last line is the exception's message.
+
+    That message can repeat what the call sent: text where a key code belongs
+    (`invalid literal for int() ... 'what was sent'`), an unknown action, the
+    URL of the phone. The record keeps the error; the log names the class.
+    """
+
+    def test_a_real_process_prints_the_exception_class_and_no_traceback(self):
+        def broken():
+            return (jsonify({"success": False}), 500) if request.path.startswith("/apps/") else None
+
+        self.stub_app.before_request(broken)
+        base_url = self.start()
+
+        def post(path, body):
+            r = requests.post(base_url + path, json=body, headers=AUTH, timeout=15)
+            self.assertLess(r.status_code, 300, r.text)
+            return r.json()
+
+        key = post("/operations", {"steps": [{"action": "key", "keycode": FAKE_KEY}]})["operation_id"]
+        app = post("/operations", {"steps": [{"action": "start_app", "package": "com.fake.app"}]})["operation_id"]
+        bad = post("/procedures", {"sync": True, "steps": [{"action": FAKE_ACTION, "text": FAKE_TYPED}]})
+        self.assertEqual(bad["status"], "failed", bad)
+        deadline = time.time() + 15
+        for op in (key, app):
+            while requests.get(f"{base_url}/operations/{op}", headers=AUTH, timeout=5).json()["status"] != "failed":
+                self.assertLess(time.time(), deadline, "an operation that cannot work did not fail")
+                time.sleep(0.05)
+        failed = ((key, "Operation", "ValueError"), (app, "Operation", "HTTPError"),
+                  (bad["id"], "Procedure", "StepValidationError"))
+
+        served = requests.get(base_url + "/logs?n=4000", headers=AUTH, timeout=5)
+        printed = self.stop_and_read_output()
+        for where, text in {"stdout+stderr": printed, "GET /logs": served.text}.items():
+            self.assertNotIn("Traceback", text, f"a traceback is in {where}")
+            for sent in (FAKE_KEY, FAKE_ACTION, FAKE_TYPED):
+                self.assertNotIn(sent, text, f"what a failed run was sent is in {where}")
+            for ident, kind, exc in failed:
+                self.assertRegex(text, rf"{kind} failed id={ident} \({exc}\)", where)
+        self.assertEqual(len(re.findall(r"\[ERROR\] (?:Operation|Procedure) failed id=", printed)), 3)
 
 
 if __name__ == "__main__":
