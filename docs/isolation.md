@@ -50,8 +50,8 @@ A ticket (`ort_…`) is a short-lived bearer bound to one owner and one lease.
 | Route | For | Notes |
 |---|---|---|
 | `WS /relay/cdp/<lease_id>` | the owner's browser (DevTools) | Playwright `connectOverCDP(url, {headers: {"X-Orch-Ticket": t}})`. The Watch screencast travels on this socket. The path's lease must equal the ticket's. |
-| `GET/POST/PUT/DELETE /relay/phone/<path>` | the owner's phone Control API | `<path>` is the Control API path (`device/input`, `device/screenshot/base64`, `ui/command`, …). `config` and `..` are refused. |
-| `WS /relay/phone/stream` | the phone's screen and input (Watch / take-over) | Frames out at `ORCH_PHONE_FPS`; `{type, x, y, text, keycode, …}` input events in. |
+| `GET/POST/PUT/DELETE /relay/phone/<path>` | the owner's phone Control API | `<path>` is the Control API path (`device/input`, `device/screenshot/base64`, `ui/command`, `adb/install`, …). `config`, `..` and `://` are refused. JSON bodies and file uploads (`multipart/form-data`, raw bytes) are forwarded, up to `ORCH_RELAY_MAX_BODY_MB` (default 256; `413 body_too_large` above it). |
+| `WS /relay/phone/stream` | the phone's screen and input (Watch / take-over) | Frames out at `ORCH_PHONE_FPS`; `{type, x, y, x1, y1, x2, y2, text, keycode, duration}` input events in, nothing else. |
 
 On every message the relay checks the ticket is live and the lease is still
 held by the ticket's owner, applies the per-lease rate limit
@@ -68,7 +68,10 @@ token (`<slug>-<8 hex>`), the same token OSLO uses for cookie jars.
 
 The container is resolved from the ticket only. An `instance_id`, `api_url`,
 `adb_connect` or `X-Cloud-Phone-Adb` in a relayed request is ignored, and the
-caller's headers are never forwarded.
+caller's headers are never forwarded, with one exception: the `Content-Type`
+of a body that is not JSON, which the phone needs to read an uploaded file.
+The relay holds a forwarded body in memory, so `ORCH_RELAY_MAX_BODY_MB` is
+also the most memory one upload can take.
 
 ### Containers accept the orchestrator only
 

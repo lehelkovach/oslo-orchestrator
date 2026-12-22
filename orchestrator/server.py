@@ -198,6 +198,9 @@ ORCH_CHROME_RELAY_BIND = os.environ.get("ORCH_CHROME_RELAY_BIND", "127.0.0.1")
 ORCH_TICKET_TTL_SECONDS = int(os.environ.get("ORCH_TICKET_TTL_SECONDS", "300"))
 ORCH_RELAY_RATE = float(os.environ.get("ORCH_RELAY_RATE", "50"))
 ORCH_RELAY_BURST = int(os.environ.get("ORCH_RELAY_BURST", "200"))
+# Largest body /relay/phone/* forwards (an app file to `adb/install` is the big
+# one). The relay holds the body in memory while it forwards it.
+ORCH_RELAY_MAX_BODY_BYTES = int(float(os.environ.get("ORCH_RELAY_MAX_BODY_MB", "256")) * 1024 * 1024)
 ORCH_REQUIRE_TICKETS = os.environ.get("ORCH_REQUIRE_TICKETS", "").lower() in {"1", "true", "yes"}
 ORCH_PUBLIC_URL = os.environ.get("ORCH_PUBLIC_URL", "")
 ORCH_PHONE_FPS = float(os.environ.get("ORCH_PHONE_FPS", "4"))
@@ -2578,13 +2581,33 @@ def _phone_instance_for(record):
     return inst
 
 
+def _read_relay_body(limit):
+    """The request body, or None when it is longer than `limit` bytes.
+
+    A declared length over the limit is refused without reading. A body with
+    no declared length (chunked) is read up to one byte past the limit.
+    """
+    if (request.content_length or 0) > limit:
+        return None
+    chunks, total = [], 0
+    while total <= limit:
+        chunk = request.stream.read(min(65536, limit + 1 - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    return None if total > limit else b"".join(chunks)
+
+
 @app.route("/relay/phone/<path:sub>", methods=["GET", "POST", "PUT", "DELETE"])
 def relay_phone(sub):
     """Forward one Control API call to the ticket's phone, and only that phone.
 
     The instance comes from the ticket's lease. A body or query that names an
     instance, API URL or ADB serial is not read for routing, and the caller's
-    headers are not forwarded (the orchestrator sets its own).
+    headers are not forwarded (the orchestrator sets its own). The one header
+    taken from the caller is the Content-Type of a body that is not JSON (an
+    app file as multipart/form-data): the phone cannot parse the body without it.
     """
     token, record, err = _ticket_or_error("phone")
     if err:
@@ -2600,12 +2623,32 @@ def relay_phone(sub):
     if not inst:
         return jsonify({"error": "phone not found for this lease", "code": "lease_gone"}), 404
     params = [(k, v) for k, v in request.args.items(multi=True) if k != "ticket"]
-    body = request.get_json(silent=True) if request.method in ("POST", "PUT") else None
+    body, raw, headers = None, None, _control_headers(inst)
+    if request.method in ("POST", "PUT"):
+        raw = _read_relay_body(ORCH_RELAY_MAX_BODY_BYTES)
+        if raw is None:
+            logger.warning("Relay refused a body over ORCH_RELAY_MAX_BODY_MB lease=%s verb=%s limit_bytes=%d; "
+                           "raise the limit or send a smaller file", record["lease_id"], verb,
+                           ORCH_RELAY_MAX_BODY_BYTES)
+            _audit.record(owner=record["owner_token"], lease=record["lease_id"], kind="phone", verb=verb,
+                          ms=0, ok=False)
+            return jsonify({"error": f"body over the relay limit of {ORCH_RELAY_MAX_BODY_BYTES} bytes",
+                            "code": "body_too_large", "limit_bytes": ORCH_RELAY_MAX_BODY_BYTES}), 413
+        if request.is_json:
+            # JSON goes on as it always did: parsed, re-serialised, dropped if it does not parse.
+            try:
+                body = json.loads(raw)
+            except ValueError:
+                body = None
+            raw = None
+        elif raw:
+            headers["Content-Type"] = request.headers.get("Content-Type") or "application/octet-stream"
+            logger.debug("Relay body lease=%s verb=%s bytes=%d", record["lease_id"], verb, len(raw))
     t0 = time.perf_counter()
     ok = False
     try:
         resp = requests.request(request.method, f"{inst['api_url']}/{sub}", params=params, json=body,
-                                headers=_control_headers(inst), timeout=ORCH_API_TIMEOUT)
+                                data=raw or None, headers=headers, timeout=ORCH_API_TIMEOUT)
         ok = resp.status_code < 400
         out = Response(resp.content, status=resp.status_code,
                        content_type=resp.headers.get("Content-Type", "application/json"))
@@ -2683,7 +2726,8 @@ def relay_phone_stream():
         return _control_get(inst["api_url"], "/device/screenshot/base64", instance=inst)
 
     def send_input(event):
-        allowed = {k: event[k] for k in ("type", "x", "y", "x2", "y2", "text", "keycode", "duration") if k in event}
+        allowed = {k: event[k] for k in ("type", "x", "y", "x1", "y1", "x2", "y2", "text", "keycode", "duration")
+                   if k in event}
         return _control_post(inst["api_url"], "/device/input", allowed, instance=inst)
 
     def run(ws):
