@@ -29,6 +29,7 @@ OFFLINE_SUITES=(
     "procedure-api:tests.test_procedure_api"
     "isolation:tests.test_isolation"
     "isolation-gate:tests.test_isolation_gate"
+    "phone-relay:tests.test_phone_relay"
     "user-volumes:tests.test_user_volumes"
     "user-volumes-real:tests.test_user_volumes_real"
     "oci-provider:tests.test_oci_compute_provider"
