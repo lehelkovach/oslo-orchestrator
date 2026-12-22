@@ -114,6 +114,29 @@ class Base(tuv.ServerBase):
 
 
 # ---------------------------------------------------------------------------
+# What the code reading said about today, as tests
+# ---------------------------------------------------------------------------
+
+class WhatExistsToday(Base):
+    def test_per_owner_volumes_are_off_unless_asked_for(self):
+        self.assertIn('os.environ.get("ORCH_PHONE_DATA", "instance")', inspect.getsource(orch))
+        self.assertEqual(self.saved["ORCH_PHONE_DATA"], os.environ.get("ORCH_PHONE_DATA", "instance"))
+        orch.ORCH_PHONE_DATA = self.saved["ORCH_PHONE_DATA"]
+        self.assertEqual(orch._phone_per_user(), os.environ.get("ORCH_PHONE_DATA", "instance") == "per_user")
+
+    def test_per_owner_volumes_cannot_be_used_with_oci_phones(self):
+        orch.ORCH_PHONE_DATA = "per_user"
+        orch.ORCH_DEPLOY_MODE = "oci"
+        self.assertIn("oci phones keep /data on their own VM", orch.volume_config_refusal())
+        r = self.phone(OWNER_A)  # and if it were started anyway, the lease is refused
+        self.assertEqual((r.status_code, r.get_json()["code"]), (501, "per_user_unsupported"))
+        self.assertEqual(self.host.calls, [], "no volume was touched")
+        orch.ORCH_DEPLOY_MODE = "mock"
+        orch.ORCH_PHONE_PROVIDER = "oci"
+        self.assertIn("does not combine with ORCH_PHONE_DATA=per_user", orch.provider_config_refusal())
+
+
+# ---------------------------------------------------------------------------
 # 1. The same owner comes back to their data
 # ---------------------------------------------------------------------------
 
