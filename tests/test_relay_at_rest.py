@@ -25,9 +25,10 @@ import json
 import logging
 import os
 import re
-import subprocess
+import socket
 import time
 import unittest
+from urllib.parse import urlparse
 
 import requests
 import simple_websocket
@@ -86,7 +87,9 @@ class RedactKeysAndCommands(unittest.TestCase):
     def test_navigation_keys_are_named_and_every_other_key_is_not(self):
         named = {3: "HOME", 4: "BACK", 19: "DPAD_UP", 20: "DPAD_DOWN", 21: "DPAD_LEFT", 22: "DPAD_RIGHT",
                  23: "DPAD_CENTER", 24: "VOLUME_UP", 25: "VOLUME_DOWN", 26: "POWER", 61: "TAB", 66: "ENTER",
-                 67: "DEL", 82: "MENU", 111: "ESCAPE", 187: "APP_SWITCH"}
+                 67: "DEL", 82: "MENU", 84: "SEARCH", 92: "PAGE_UP", 93: "PAGE_DOWN", 111: "ESCAPE",
+                 112: "FORWARD_DEL", 122: "MOVE_HOME", 123: "MOVE_END", 160: "NUMPAD_ENTER", 164: "VOLUME_MUTE",
+                 187: "APP_SWITCH", 223: "SLEEP", 224: "WAKEUP"}
         for code, name in named.items():
             self.assertEqual(redact({"type": "key", "keycode": code}), {"type": "key", "keycode": name})
             self.assertEqual(redact({"type": "key", "keycode": str(code)})["keycode"], name)
@@ -259,11 +262,11 @@ class StoredRecordsHoldNoPassword(base.PhoneRelayCase):
 
         def answer():
             body = request.get_json(silent=True)
-            if self.echo and request.path == "/device/input" and isinstance(body, dict) and "text" in body:
-                # A phone that says back what it was told to type, in its answer and in an error string.
+            if self.echo and request.path == "/device/input" and isinstance(body, dict):
+                # A phone that says back what it was sent, in its answer and in an error string.
                 self.calls.append({"method": request.method, "path": request.path, "json": body})
-                return jsonify({"success": body["text"] != FAKE_PASS, "status": "healthy", "echo": body,
-                                "error": f"cannot type {body['text']} into the field"})
+                return jsonify({"success": body.get("text") != FAKE_PASS, "status": "healthy", "echo": body,
+                                "error": f"cannot type {body.get('text')} into the field"})
             return None
 
         self.stub_app.before_request(answer)
@@ -360,7 +363,9 @@ class StoredRecordsHoldNoPassword(base.PhoneRelayCase):
             "instance_id": self.inst, "steps": [
                 {"action": "wait", "duration_ms": 400},
                 {"action": "type", "text": FAKE_TYPED},
-                {"action": "key", "keycode": 66}]})
+                {"action": "key", "keycode": 66},
+                {"action": "key", "keycode": 45},
+                {"action": "shell", "command": f"input text {FAKE_TYPED}"}]})
         op_id = queued.json()["procedure_id"]
         seen, statuses, final = self.follow("procedures", op_id)
         self.assertIn("running", statuses)
@@ -368,8 +373,16 @@ class StoredRecordsHoldNoPassword(base.PhoneRelayCase):
         self.assert_clean("the stored procedure", self.at_rest(op_id))
         self.assertEqual(final["status"], "done", final)
         self.assertEqual(self.typed_on_the_phone(), [FAKE_TYPED])
-        self.assertEqual(final["payload"]["steps"][1], {"action": "type", "text": f"<{len(FAKE_TYPED)} chars>"})
-        self.assertEqual([s["status"] for s in final["result"]["steps"]], ["ok", "ok", "ok"])
+        self.assertEqual(final["payload"]["steps"], [
+            {"action": "wait", "duration_ms": 400},
+            {"action": "type", "text": f"<{len(FAKE_TYPED)} chars>"},
+            {"action": "key", "keycode": "ENTER"},
+            {"action": "key", "keycode": "<key>"},
+            {"action": "shell", "command": f"<input, {len(FAKE_TYPED) + 11} chars>"}])
+        self.assertEqual([s["status"] for s in final["result"]["steps"]], ["ok"] * 5)
+        sent = [c["json"] for c in self.calls if c["method"] == "POST" and c["json"]]
+        self.assertIn({"type": "key", "keycode": 45}, sent)
+        self.assertIn({"command": f"input text {FAKE_TYPED}"}, sent)
 
     def test_a_phone_that_echoes_the_password_does_not_put_it_in_the_record(self):
         self.echo = True
@@ -384,13 +397,38 @@ class StoredRecordsHoldNoPassword(base.PhoneRelayCase):
         # What the phone answered is otherwise kept: the echo of the user name step is still its answer.
         self.assertIn("cannot type", json.dumps(final["result"]["results"]))
         # The procedure runner stops at the step the phone refused (the password) and stores its error string.
+        login["login"]["password_label"] = "fake-label-at-rest"
         failed = requests.post(f"{self.h.base}/procedures", headers=self.h.headers(), timeout=15,
                                json={**login, "sync": True})
         self.assertEqual(failed.json()["status"], "failed", failed.text)
         for text in (failed.text, self.at_rest(failed.json()["id"])):
             self.assertNotIn(FAKE_PASS, text, "a password the phone echoed is in the procedure's record")
-        self.assertIn("cannot type <redacted> into the field", failed.json()["error"])
+        record = failed.json()
+        self.assertEqual(record["error"], "cannot type <redacted> into the field")
+        refused = record["result"]["steps"][record["result"]["failed_index"]]
+        self.assertEqual(refused["result"]["echo"], {"type": "text", "text": "<redacted>"})
+        self.assertEqual(refused["result"]["error"], "cannot type <redacted> into the field")
+        # Only the password is replaced: the label of the password field is the phone's answer, as it was sent.
+        self.assertEqual(record["result"]["steps"][4]["result"]["echo"],
+                         {"type": "tap_label", "label": "fake-label-at-rest"})
         self.assertEqual(self.typed_on_the_phone().count(FAKE_PASS), 2, "the phone was not sent the real password")
+
+
+class AFailedOperationsErrorHoldsNoPassword(base.PhoneRelayCase):
+    def test_an_error_string_that_repeats_the_password_is_stored_without_it(self):
+        # The only way a password gets into an exception here: an app package equal to it, in the URL of a phone
+        # that answers an error.
+        def broken():
+            return (jsonify({"success": False}), 500) if request.path.startswith("/apps/") else None
+
+        self.stub_app.before_request(broken)
+        op_id = requests.post(f"{self.h.base}/operations", headers=self.h.headers(), timeout=5, json={
+            "instance_id": self.pa["session"]["instance_id"], "operation": "login", "app_package": FAKE_PASS,
+            "login": {"username": FAKE_USER, "password": FAKE_PASS}}).json()["operation_id"]
+        final = wait_done(self, self.h.base, "operations", op_id)
+        self.assertEqual(final["status"], "failed", final)
+        self.assertIn("/apps/<redacted>/start", final["error"])
+        self.assertNotIn(FAKE_PASS, final["error"])
 
 
 class NothingTypedIsInTheStateFile(base.RealOrchestratorCase):
@@ -450,10 +488,10 @@ def failing_phone(state):
         mode = state.get("mode")
         sent = request.get_data(as_text=True)
         state.setdefault("got", []).append((request.path, request.get_json(silent=True)))
-        if mode == "500":
-            return jsonify({"success": False, "error": f"the phone broke on {sent}"}), 500
-        if mode == "401":
-            return jsonify({"success": False, "error": "Unauthorized", "code": "auth_invalid"}), 401
+        if mode in ("500", "404"):
+            return jsonify({"success": False, "error": f"the phone broke on {sent}"}), int(mode)
+        if mode in ("401", "403"):
+            return jsonify({"success": False, "error": "Unauthorized", "code": "auth_invalid"}), int(mode)
         if mode == "garbage":
             return Response(f"<html>not json at all {sent}</html>", status=200, content_type="text/html")
         if mode == "slow":
@@ -474,8 +512,10 @@ class _Records(logging.Handler):
 class PhoneRoutesAnswerAFailingPhone(base.PhoneRelayCase):
     EXPECTED = {
         "500": (502, "upstream_error"),
+        "404": (502, "upstream_error"),
         "garbage": (502, "upstream_error"),
         "401": (502, "upstream_auth"),
+        "403": (502, "upstream_auth"),
         "refused": (502, "upstream_unreachable"),
         "slow": (504, "upstream_timeout"),
     }
@@ -532,8 +572,8 @@ class PhoneRoutesAnswerAFailingPhone(base.PhoneRelayCase):
                 self.assertTrue(answer.get("error"), why)
                 self.assertNotIn(FAKE_SENT, r.text, f"{why}: the answer repeats what was sent")
                 self.assertNotIn("not json at all", r.text, f"{why}: the answer repeats the phone's body")
-                if mode == "500":
-                    self.assertEqual(answer["upstream_status"], 500, why)
+                if mode in ("500", "404"):
+                    self.assertEqual(answer["upstream_status"], int(mode), why)
                 if mode == "slow":
                     self.assertEqual(answer["timeout_seconds"], 0.3, why)
                     self.assertLess(took, 0.9, f"{why}: answered after {took:.2f}s")
@@ -650,8 +690,8 @@ class ProcedureRunnerMasksAPhonesError(unittest.TestCase):
             self.assertEqual(len(line), 1, logged)
             self.assertRegex(line[0], r"^ERROR step 0 \(%s on mobile\) failed: cannot type <redacted> into the field"
                              % step["action"])
-            self.assertLess(len(line[0]), 320, "the phone's error string is not capped in the log")
-            self.assertIn("chars)", line[0], "a capped error does not say how long it was")
+            self.assertRegex(line[0].split("failed: ", 1)[1], r"^.{240}\.\.\.\(\d+ chars\)$",
+                             "the phone's error string is not capped at 240 characters in the log")
             # What the caller is answered is the phone's own string, as before.
             self.assertTrue(outcome["error"].startswith(f"cannot type {sent} into the field"))
 
@@ -720,12 +760,13 @@ class MaskQuery(unittest.TestCase):
         mask = cpl.mask_query
         self.assertEqual(mask('"GET /phones/i-1/logs?type=ADB&n=5&q=fake-q HTTP/1.1" 200 -'),
                          '"GET /phones/i-1/logs?type=ADB&n=5&q=[redacted] HTTP/1.1" 200 -')
-        self.assertEqual(mask("GET /x?text=a&password=b&passwd=c&clipboard=d&code=e&q=f&query=g&search=h&ticket=i"
-                              "&token=j&secret=k&otp=l&pin=m&command=n&keep=o HTTP/1.1"),
-                         "GET /x?text=[redacted]&password=[redacted]&passwd=[redacted]&clipboard=[redacted]"
-                         "&code=[redacted]&q=[redacted]&query=[redacted]&search=[redacted]&ticket=[redacted]"
-                         "&token=[redacted]&secret=[redacted]&otp=[redacted]&pin=[redacted]&command=[redacted]"
-                         "&keep=o HTTP/1.1")
+        hidden = ("text", "password", "passwd", "pwd", "clipboard", "code", "otp", "pin", "q", "query", "search",
+                  "ticket", "token", "api_token", "auth_token", "secret", "api_key", "authorization", "command",
+                  "cmd", "key", "keycode")
+        self.assertEqual(mask("GET /x?" + "&".join(f"{name}=fake-{i}" for i, name in enumerate(hidden))
+                              + "&keep=o&type=ADB&n=5 HTTP/1.1"),
+                         "GET /x?" + "&".join(f"{name}=[redacted]" for name in hidden)
+                         + "&keep=o&type=ADB&n=5 HTTP/1.1")
         # A name is read the way the server reads it: decoded, any case.
         self.assertEqual(mask("/x?TEXT=a&te%78t=b&new_password=c&p+q=d"),
                          "/x?TEXT=[redacted]&te%78t=[redacted]&new_password=[redacted]&p+q=d")
@@ -733,6 +774,15 @@ class MaskQuery(unittest.TestCase):
         self.assertEqual(mask('"POST /relay/phone/adb/push-raw?path=/sdcard/fake.bin&note=fake&flag HTTP/1.1"'),
                          '"POST /relay/phone/adb/push-raw?path=[redacted]&note=[redacted]&flag HTTP/1.1"')
         self.assertEqual(mask("ws /relay/phone/stream?ticket=ort_fake"), "ws /relay/phone/stream?ticket=[redacted]")
+        # The access log decodes quotes and non-ASCII spaces; a value does not end at one.
+        self.assertEqual(mask('"GET /x?text=fake%20a"b\'c\u3000d\u00a0e&n=1 HTTP/1.1" 200 -'),
+                         '"GET /x?text=[redacted]&n=1 HTTP/1.1" 200 -')
+        # A request line the server refused because of a raw space is logged too.
+        self.assertEqual(mask("code 400, message Bad request syntax ('GET /x?n=1&text=fake a b HTTP/1.1')"),
+                         "code 400, message Bad request syntax ('GET /x?n=1&text=[redacted] HTTP/1.1')")
+        self.assertEqual(mask("GET /x?n=fake a&m=2 HTTP/1.1"), "GET /x?n=[redacted]&m=2 HTTP/1.1")
+        self.assertEqual(mask("first /a?n=1&q=fake-1 then /b?text=fake-2&m=3 end"),
+                         "first /a?n=1&q=[redacted] then /b?text=[redacted]&m=3 end")
         for untouched in ("no query here", "GET /health HTTP/1.1", "what? nothing", 404, None):
             self.assertEqual(mask(untouched), untouched)
 
@@ -759,6 +809,16 @@ class QueryTextStaysOutOfTheAccessLog(base.RealOrchestratorCase):
         # A parameter name sent percent-encoded (requests would decode it before sending).
         status, _ = base.raw_request(base_url, "GET", f"/relay/phone/ui/dump?te%78t={encoded}", headers=ticket)
         self.assertEqual(status, 200)
+        # Quotes and a non-ASCII space, which the access log prints decoded.
+        decoded = "fake-query-23-head%22fake-query-23-quote%27fake-query-23-apos%E3%80%80fake-query-23-tail"
+        status, _ = base.raw_request(base_url, "GET", f"/relay/phone/ui/dump?text={decoded}&n=1", headers=ticket)
+        self.assertEqual(status, 200)
+        # A request line with a raw space: refused by the server (400), and logged.
+        u = urlparse(base_url)
+        with socket.create_connection((u.hostname, u.port), timeout=5) as s:
+            s.sendall(b"GET /relay/phone/ui/dump?text=fake-query-24-head fake-query-24-tail HTTP/1.1\r\n"
+                      b"Host: x\r\nConnection: close\r\n\r\n")
+            self.assertIn(b" 400 ", s.recv(4096).split(b"\r\n", 1)[0])
         served = requests.get(base_url + "/logs?n=4000", headers=AUTH, timeout=5)
         printed = self.stop_and_read_output()
 
@@ -767,7 +827,9 @@ class QueryTextStaysOutOfTheAccessLog(base.RealOrchestratorCase):
         for value in list(values.values()) + [in_url, phones]:
             self.assertIn(value, reached, "a query value never reached the phone")
         self.assertIn(f"text={encoded}", reached, "the relay did not read the encoded name as `text`")
+        self.assertIn("fake-query-23-tail", reached)
         self.assertIn("/relay/phone/ui/dump?", printed)
+        self.assertIn("Bad request syntax", printed)
 
         for where, text in {"stdout+stderr": printed, "GET /logs": served.text}.items():
             self.assertNotIn("fake-query-", text, f"a query value is in {where}")
@@ -775,7 +837,8 @@ class QueryTextStaysOutOfTheAccessLog(base.RealOrchestratorCase):
         kept = "&".join(f"{name}=[redacted]" for name in names)
         self.assertIn(f'"GET /relay/phone/ui/dump?{kept} HTTP/1.1" 200', printed)
         self.assertIn(f'"POST /relay/phone/ui/text?{kept} HTTP/1.1" 200', printed)
-        self.assertIn("/relay/phone/ui/dump?te%78t=[redacted] ", printed)
+        # werkzeug decodes the name before it logs the line.
+        self.assertIn('"GET /relay/phone/ui/dump?text=[redacted] HTTP/1.1" 200', printed)
         self.assertIn("/relay/phone/ui/dump?ticket=[redacted]&text=[redacted] ", printed)
         # Off the relay a parameter that is not free text is still shown.
         self.assertIn(f'"GET /phones/{inst}/logs?type=ADB&n=5&q=[redacted] HTTP/1.1" 200', printed)

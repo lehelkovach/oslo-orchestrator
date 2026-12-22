@@ -43,7 +43,8 @@ A ticket (`ort_…`) is a short-lived bearer bound to one owner and one lease.
   bearer, and a revocation survives a restart.
 - Presented as `X-Orch-Ticket: <ticket>`, or `Authorization: Bearer <ticket>`,
   or `?ticket=` for browser WebSockets that cannot set headers (the Watch
-  page). The access log redacts `ticket=` values.
+  page). The access log redacts `ticket=` values, and every other query value
+  under `/relay/`.
 
 ## The relay
 
@@ -92,7 +93,31 @@ healthy". The refusal and the log name the status, never the `Location`.
 Text typed on a phone is never written to the log. The take-over stream, the
 `/phones/<id>/*` routes, operations and procedures log an input event as its
 type and the length of its text (`'text': '<12 chars>'`); `/relay/phone/*`
-logs no body at all. See [logging.md](logging.md).
+logs no body at all. The same holds for the other ways text reaches a phone:
+a key event is logged by name only when it is a navigation key and as `<key>`
+otherwise, a shell command as its program and length (`<input, 31 chars>`),
+and query values on `/relay/*` are hidden in the access log, names kept. See
+[logging.md](logging.md).
+
+A stored operation or procedure (`GET /operations/<id>`, `GET /procedures/<id>`,
+and the record in memory) never holds the request's password or typed text. The
+request body is stored as the log would show it, from the moment it is queued:
+a password as `***`, typed text and a login's user name as a length, a shell
+command as its program and length, a key as above. The run works from the body
+it was handed, which is gone when the run ends. What a phone answered is
+stored as the phone sent it, with one exception: the request's password values
+are replaced by `<redacted>` wherever a phone's answer or an error string
+repeats them. Typed text that a phone repeats in its own answer (a `read` of
+the screen, an error string) stays in the record.
+
+The `/phones/<id>/*` routes write the same audit line as the relay, one per
+call: `relay owner=<the phone's leaseholder, or -> lease=<its lease, or ->
+kind=phone verb=POST phones/input ms=… ok=…`. A phone that answers an error or
+something that is not JSON, refuses the connection or does not answer in
+`ORCH_API_TIMEOUT` gets a JSON answer with a code (`upstream_error`,
+`upstream_unreachable`, `upstream_timeout`, `upstream_auth`), `ok=false` in the
+audit line and one ERROR line naming the instance, the verb and the code;
+never the phone's body, what was sent, or a traceback.
 
 ### Containers accept the orchestrator only
 
