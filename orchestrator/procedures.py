@@ -24,6 +24,11 @@ Two rules the callers depend on:
 
 import time
 
+try:
+    from orchestrator.cloudphone_logging import scrub, sent_values, truncate
+except ImportError:  # running server.py directly
+    from cloudphone_logging import scrub, sent_values, truncate  # type: ignore
+
 MOBILE = "mobile"
 WEB = "web"
 CHROME = "chrome"
@@ -263,6 +268,11 @@ def validate_procedure(steps, adapters, default_surface=MOBILE, approve=False):
     return normalized
 
 
+def _for_log(message, step):
+    """A phone's or a driver's error string for the log: what the step sent masked where it is echoed, then capped."""
+    return truncate(scrub(str(message), sent_values(step)))
+
+
 def run_procedure(steps, adapters, default_surface=MOBILE, approve=False,
                   logger=None, context=None, sleep=time.sleep):
     """Validate then execute. Returns a per-step record either way."""
@@ -296,7 +306,7 @@ def run_procedure(steps, adapters, default_surface=MOBILE, approve=False,
             if not ok:
                 error = (output or {}).get("error", "step reported failure")
                 if logger:
-                    logger.error("step %s (%s on %s) failed: %s", index, action, surface, error)
+                    logger.error("step %s (%s on %s) failed: %s", index, action, surface, _for_log(error, step))
                 return {"status": "failed", "steps": results, "error": error,
                         "failed_index": index}
         except ProcedureError:
@@ -311,7 +321,9 @@ def run_procedure(steps, adapters, default_surface=MOBILE, approve=False,
                 "error": str(exc),
             })
             if logger:
-                logger.exception("step %s (%s on %s) raised", index, action, surface)
+                # No traceback: its last line is the exception's message, which can repeat what the step sent.
+                logger.error("step %s (%s on %s) raised %s: %s", index, action, surface,
+                             type(exc).__name__, _for_log(exc, step))
             return {"status": "failed", "steps": results, "error": str(exc),
                     "failed_index": index}
 

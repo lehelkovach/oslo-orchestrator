@@ -19,8 +19,44 @@ Values under keys such as `password`, `token`, `authorization`, `secret` and
 What a person typed or copied on a phone (keys `text`, `clipboard`) is logged
 as its length, so the line still names the event:
 `Control POST …/device/input payload={'type': 'text', 'text': '<12 chars>'}`.
-Key codes, coordinates and shell commands are logged as sent.
 Not every log call uses it; see [SECURITY.md](https://github.com/lehelkovach/redroid-cloud-phone/blob/master/SECURITY.md).
+
+`redact()` also hides the two other ways text reaches a phone:
+
+- **Key events** (keys `keycode`, `key`). A navigation key is logged by name:
+  `{'type': 'key', 'keycode': 'ENTER'}` (`HOME`, `BACK`, `TAB`, `ENTER`, `DEL`,
+  the D-pad, volume, `POWER`, `MENU`, `SEARCH`, `ESCAPE`, page and cursor
+  moves, `APP_SWITCH`, `SLEEP`, `WAKEUP`; by number, or by name with or without
+  `KEYCODE_`). Every other key (a letter, a digit, punctuation, a modifier, an
+  unknown code) is logged as `{'type': 'key', 'keycode': '<key>'}`, so text
+  typed one key at a time cannot be read back. The line and its time are
+  still there, one per key.
+- **Shell commands** (keys `command`, `cmd`: `adb/shell`, an `adb_shell` job,
+  a procedure's `shell` step). Logged as the program and the length,
+  `{'command': '<input, 31 chars>'}`, never the arguments. The program is the
+  first word when it is a plain name or path of at most 32 characters;
+  otherwise `<?, 31 chars>`. A command given as a list is `<input, 3 args>`.
+
+Coordinates are logged as sent.
+
+The procedure runner logs a failed step with the phone's (or a driver's) error
+string, capped at 240 characters, with what that step sent (its text, command,
+password, or a key given by name) replaced by `<redacted>` wherever the string
+repeats it: `step 0 (type on mobile) failed: cannot type <redacted> into the
+field`. A step that raises is logged the same way as one line with the
+exception's class, without a traceback.
+
+**Query strings.** The access log (werkzeug's request line) and the
+`Control GET` line keep parameter names and hide values:
+`"GET /relay/phone/ui/dump?text=[redacted]&n=[redacted] HTTP/1.1" 200`. Under
+`/relay/` every query value is hidden. Elsewhere the values of `ticket`,
+`text`, `clipboard`, `password`, `passwd`, `pwd`, `code`, `otp`, `pin`, `q`,
+`query`, `search`, `command`, `cmd`, `key`, `keycode`, `token`, `secret`,
+`api_key`, `authorization` and any name containing `password`, `token` or
+`secret` are hidden; the rest are shown (`/phones/<id>/logs?type=ADB&n=5`).
+
+The audit line of a call (`AUD`) names the verb only: `verb=POST adb/shell`,
+`verb=POST phones/jobs`, `verb=input.key`.
 
 ## Labels
 

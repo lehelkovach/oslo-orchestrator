@@ -18,10 +18,12 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import time
 from collections import deque
+from urllib.parse import unquote_plus
 
 # Subsystem labels. Three letters so text logs stay column-aligned.
 TYPES = {
@@ -54,6 +56,32 @@ _SECRET_KEYS = {
 # often as not). Logged as a length, never as the value.
 _TYPED_KEYS = {"text", "clipboard"}
 
+# A shell command (`adb/shell`, an `adb_shell` job, a procedure's `shell` step)
+# can carry typed text or a password in its arguments. Logged as its first
+# word, when that looks like a program name, and its length.
+_COMMAND_KEYS = {"command", "cmd"}
+_PROGRAM = re.compile(r"[A-Za-z0-9_./-]{1,32}\Z")
+
+# Key events. A key on this list moves around the phone and is logged by name.
+# Every other key (a letter, a digit, a modifier, an unknown code) may be part
+# of typed text and is logged as `<key>`.
+_KEY_KEYS = {"keycode", "key"}
+_NAVIGATION_KEYS = {
+    3: "HOME", 4: "BACK", 19: "DPAD_UP", 20: "DPAD_DOWN", 21: "DPAD_LEFT", 22: "DPAD_RIGHT", 23: "DPAD_CENTER",
+    24: "VOLUME_UP", 25: "VOLUME_DOWN", 26: "POWER", 61: "TAB", 66: "ENTER", 67: "DEL", 82: "MENU", 84: "SEARCH",
+    92: "PAGE_UP", 93: "PAGE_DOWN", 111: "ESCAPE", 112: "FORWARD_DEL", 122: "MOVE_HOME", 123: "MOVE_END",
+    160: "NUMPAD_ENTER", 164: "VOLUME_MUTE", 187: "APP_SWITCH", 223: "SLEEP", 224: "WAKEUP",
+}
+_NAVIGATION_NAMES = set(_NAVIGATION_KEYS.values())
+
+# Query parameters whose value is hidden in a logged request line or URL.
+_MASKED_PARAMS = _SECRET_KEYS | _TYPED_KEYS | _COMMAND_KEYS | _KEY_KEYS | {
+    "ticket", "pwd", "code", "otp", "pin", "q", "query", "search",
+}
+# A query string: up to ` HTTP/1.1` in a request line (the access log decodes quotes and non-ASCII spaces, and
+# a malformed request line can hold a raw space), else up to the next ASCII whitespace.
+_QUERY = re.compile(r"(?P<path>[^ \t\r\n?]*)\?(?P<query>[^\t\r\n]*?(?= HTTP/\d)|[^ \t\r\n]*)")
+
 _RING = deque(maxlen=int(os.environ.get("LOG_RING_SIZE", "4000")))
 _RING_LOCK = threading.Lock()
 
@@ -83,26 +111,137 @@ def _timestamp(created):
     return f"{time.strftime(_TS_FORMAT, time.localtime(created))}.{int(created % 1 * 1000):03d}"
 
 
+def _is_secret_key(lowered):
+    return lowered in _SECRET_KEYS or "password" in lowered
+
+
+def _key_label(value):
+    """A navigation key by name (`ENTER`); `<key>` for anything else."""
+    if isinstance(value, bool):
+        return "<key>"
+    if isinstance(value, int):
+        return _NAVIGATION_KEYS.get(value, "<key>")
+    if isinstance(value, str):
+        name = value.strip().upper()
+        if name.isascii() and name.isdigit():
+            return _NAVIGATION_KEYS.get(int(name), "<key>")
+        if name.startswith("KEYCODE_"):
+            name = name[len("KEYCODE_"):]
+        if name in _NAVIGATION_NAMES:
+            return name
+    return "<key>"
+
+
+def _command_label(value):
+    """`<input, 31 chars>`: the program and the length of a shell command, never its arguments."""
+    if isinstance(value, (list, tuple)):
+        first, size = (str(value[0]) if value else ""), f"{len(value)} args"
+    else:
+        text = str(value)
+        first, size = (text.split() or [""])[0], f"{len(text)} chars"
+    return f"<{first if _PROGRAM.match(first) else '?'}, {size}>"
+
+
 def redact(value):
     """Drop secrets from verbose log payloads. Never print passwords, tokens or typed text.
 
     Typed text (`text`, `clipboard`) keeps its length, so a line
     still says what kind of event it was: `{'type': 'text', 'text': '<12 chars>'}`.
+    A shell command keeps its program and length (`'command': '<input, 31 chars>'`).
+    A key event names a navigation key (`'keycode': 'ENTER'`) and shows any
+    other key as `'<key>'`.
     """
     if isinstance(value, dict):
         out = {}
         for key, item in value.items():
             lowered = str(key).lower()
-            if lowered in _SECRET_KEYS or "password" in lowered:
+            if _is_secret_key(lowered):
                 out[key] = "***"
-            elif lowered in _TYPED_KEYS and item is not None:
+            elif item is None:
+                out[key] = None
+            elif lowered in _TYPED_KEYS:
                 out[key] = f"<{len(str(item))} chars>"
+            elif lowered in _COMMAND_KEYS:
+                out[key] = _command_label(item)
+            elif lowered in _KEY_KEYS:
+                out[key] = _key_label(item)
             else:
                 out[key] = redact(item)
         return out
     if isinstance(value, (list, tuple)):
         return [redact(item) for item in value]
     return value
+
+
+def sent_values(value, secrets_only=False):
+    """The strings in `value` that `redact()` hides, for `scrub()` to find where they are echoed.
+
+    A password or token, typed text, a shell command and a key given by a
+    name that is not a navigation key. With `secrets_only`, passwords and
+    tokens alone. A numeric key code is left out: replacing "66" wherever it
+    appears would damage a message and hide nothing.
+    """
+    found = set()
+    if isinstance(value, dict):
+        for key, item in value.items():
+            lowered = str(key).lower()
+            if isinstance(item, (dict, list, tuple)):
+                found |= sent_values(item, secrets_only)
+                continue
+            # Narrower than redact(): `password_label` names a field on the screen, it is not a password.
+            secret = lowered in _SECRET_KEYS or lowered.endswith(("password", "passwd"))
+            if item is None or isinstance(item, bool) or not str(item):
+                continue
+            if lowered in _KEY_KEYS and (str(item).isdigit() or _key_label(item) != "<key>"):
+                continue
+            if secret or (not secrets_only and lowered in _TYPED_KEYS | _COMMAND_KEYS | _KEY_KEYS):
+                found.add(str(item))
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            found |= sent_values(item, secrets_only)
+    return found
+
+
+def scrub(value, hidden, marker="<redacted>"):
+    """`value` with every string of `hidden` replaced by `marker`, wherever it appears in a string."""
+    if not hidden:
+        return value
+    if isinstance(value, str):
+        for item in sorted(hidden, key=len, reverse=True):
+            value = value.replace(item, marker)
+        return value
+    if isinstance(value, dict):
+        return {(scrub(key, hidden, marker) if isinstance(key, str) else key): scrub(item, hidden, marker)
+                for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [scrub(item, hidden, marker) for item in value]
+    return value
+
+
+def mask_query(text):
+    """Hide query-string values in a logged request line or URL; the parameter names stay.
+
+    Anywhere: the values of free-text and secret parameters (`text`,
+    `password`, `clipboard`, `code`, `q`, `ticket`, ...), with the name read
+    as the server reads it (decoded, any case). Under `/relay/`: every value,
+    because there the query is the owner's and goes to the phone as it is.
+    """
+    if not isinstance(text, str) or "?" not in text:
+        return text
+
+    def one(match):
+        every = "/relay/" in match.group("path")
+        pairs = []
+        for pair in match.group("query").split("&"):
+            name, equals, _ = pair.partition("=")
+            lowered = unquote_plus(name).lower()
+            if equals and (every or " " in pair or lowered in _MASKED_PARAMS
+                           or any(word in lowered for word in ("password", "token", "secret"))):
+                pair = f"{name}=[redacted]"
+            pairs.append(pair)
+        return f"{match.group('path')}?{'&'.join(pairs)}"
+
+    return _QUERY.sub(one, text)
 
 
 def truncate(text, limit=240):

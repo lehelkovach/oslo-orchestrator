@@ -207,10 +207,21 @@ failed wake is answered once with its own code: `oci_capacity` (503),
 
 These forward to the instance's Control API with `ORCH_CONTROL_API_TOKEN` and
 the instance's ADB serial in `X-Cloud-Phone-Adb`. They return the Control
-API's JSON. `404` if the instance is unknown. If the Control API answers
-with an error status, the orchestrator answers `500`. If it answers with a
-redirect (`301`, `302`, `303`, `307`, `308` with a `Location`), the redirect is
-not followed and the orchestrator answers `502 {"code": "upstream_redirect"}`.
+API's JSON. `404` if the instance is unknown. A phone that fails is answered
+with JSON `{"code", "error"}`, never the phone's body:
+
+| The phone | Answer |
+|---|---|
+| answers an error status (4xx, 5xx) | `502 upstream_error`, with `upstream_status` |
+| answers something that is not JSON | `502 upstream_error` |
+| rejects the orchestrator's token (`401`, `403`) | `502 upstream_auth` |
+| refuses the connection | `502 upstream_unreachable` |
+| does not answer within `ORCH_API_TIMEOUT` | `504 upstream_timeout`, with `timeout_seconds` |
+| answers a redirect (`301`, `302`, `303`, `307`, `308` with a `Location`) | `502 upstream_redirect`; the redirect is not followed |
+
+Before 2026-12-22 the first five were a `500` HTML page. Each call writes one
+audit line (`verb=GET phones/health`, `ok=true` or `false`) and a failure one
+ERROR line: see [isolation.md](../isolation.md).
 
 Each call to a phone waits `ORCH_API_TIMEOUT` seconds (default 30). The
 Control API's install routes (`POST adb/install`, `POST apps/install`,
@@ -258,8 +269,17 @@ or explicit steps with actions `start_app` (`package`), `input_text` (`text`),
 
 Returns `202 {"operation_id", "status": "queued"}`. Poll
 `GET /operations/<op_id>` for `status` (`queued`, `running`, `done`,
-`failed`), `result` and `error`. The stored operation includes the request
-body as sent, including any password.
+`failed`), `result` and `error`.
+
+The stored operation never holds the request's password or typed text, while
+it runs or after. `payload` is the request body as the log would show it: a
+password as `"***"`, `text` and the login's `username` as `"<12 chars>"`, a
+key code as a navigation key's name (`"ENTER"`) or `"<key>"`, a shell
+`command` as `"<input, 31 chars>"`. `result.steps` (the steps that ran) is
+masked the same way. `result.results` (what the phone answered) and `error`
+are kept, with the request's password values replaced by `"<redacted>"` if
+they repeat them. Before 2026-12-22 the record held the request body as sent,
+including the password.
 
 ## Procedures
 
@@ -284,13 +304,18 @@ A procedure record:
 ```
 
 `status` is `queued`, `running`, `done`, `failed` or `needs_approval`.
+`payload` is masked as for an operation (above), in the answer to a `sync`
+`POST` too. Each step's `result` and `error`, and the record's `error`, are
+what the phone or driver answered, with the request's password values
+replaced by `"<redacted>"`.
 
 ## Logs
 
 `GET /logs?type=ORC,CMD&n=200` returns the orchestrator's own recent log
 lines, in the same format as the Control API's `/logs`. Unlike the Control
 API, this endpoint requires the token. Text typed on a phone is logged as its
-length (`'text': '<12 chars>'`), never as the text: see
+length (`'text': '<12 chars>'`), never as the text; a key as a navigation
+key's name or `<key>`; a shell command as its program and length: see
 [logging.md](../logging.md).
 
 ## Browsers, tickets and the relay

@@ -12,6 +12,7 @@ Features:
 - Queue operations, procedures, and relay to Control API
 """
 
+import functools
 import json
 import os
 import subprocess
@@ -73,27 +74,35 @@ except ImportError:  # pragma: no cover - exercised only where the dep is missin
 
 try:
     from orchestrator.cloudphone_logging import configure as _configure_logging
-    from orchestrator.cloudphone_logging import redact, recent_logs
+    from orchestrator.cloudphone_logging import mask_query, redact, recent_logs, scrub, sent_values
 except ImportError:  # running server.py directly
     from cloudphone_logging import configure as _configure_logging  # type: ignore
-    from cloudphone_logging import redact, recent_logs  # type: ignore
+    from cloudphone_logging import mask_query, redact, recent_logs, scrub, sent_values  # type: ignore
 
 app = Flask(__name__)
 
 
 class _RedactTicketFilter:
-    """Keep `?ticket=` values out of the access log (werkzeug logs the request line)."""
+    """Keep `?ticket=` values, and query values that are free text, out of the access log.
+
+    werkzeug logs the request line. `mask_query` hides the values of `text`,
+    `password`, `clipboard`, `code`, `q` and the like everywhere, and every
+    query value under `/relay/`; the parameter names stay.
+    """
 
     import re as _re
     _pattern = _re.compile(r"(ticket=)[^&\s\"']+")
 
+    def _clean(self, text):
+        return mask_query(self._pattern.sub(r"\1[redacted]", text))
+
     def filter(self, record):
         try:
             if record.args:
-                record.args = tuple(self._pattern.sub(r"\1[redacted]", a) if isinstance(a, str) else a
+                record.args = tuple(self._clean(a) if isinstance(a, str) else a
                                     for a in (record.args if isinstance(record.args, tuple) else (record.args,)))
             if isinstance(record.msg, str):
-                record.msg = self._pattern.sub(r"\1[redacted]", record.msg)
+                record.msg = self._clean(record.msg)
         except Exception:  # noqa: BLE001 - a log filter must never break a request
             pass
         return True
@@ -504,7 +513,7 @@ def _control_post(api_url: str, path: str, payload=None, instance=None):
 
 def _control_get(api_url: str, path: str, instance=None):
     url = f"{api_url}{path}"
-    logger.info("Control GET %s", url)
+    logger.info("Control GET %s", mask_query(url))
     resp = requests.get(url, headers=_control_headers(instance), timeout=ORCH_API_TIMEOUT,
                         allow_redirects=False)
     _raise_for_control_status(resp, url)
@@ -1092,6 +1101,20 @@ def _build_login_steps(payload):
     return steps
 
 
+def _stored_request(payload):
+    """What a stored operation or procedure keeps of its request body.
+
+    The body as `redact()` shows it (a password as `***`, typed text as its
+    length), with a login's user name as a length too. The run itself works
+    from the body it was handed, which is gone when the run is over.
+    """
+    kept = redact(payload)
+    login = kept.get("login") if isinstance(kept, dict) else None
+    if isinstance(login, dict) and login.get("username") is not None:
+        login["username"] = f"<{len(str(login['username']))} chars>"
+    return kept
+
+
 def _run_operation(op_id, payload):
     with _ops_lock:
         op = _ops.get(op_id)
@@ -1100,6 +1123,8 @@ def _run_operation(op_id, payload):
         op["status"] = "running"
         op["updated_at"] = time.time()
 
+    # The request's passwords: replaced wherever a phone's answer or an error repeats them.
+    hidden = sent_values(payload, secrets_only=True)
     try:
         # Without the login block: it is what gets typed. The steps built from it are logged with lengths.
         logger.info("Operation started id=%s payload=%s", op_id,
@@ -1120,14 +1145,14 @@ def _run_operation(op_id, payload):
 
         with _ops_lock:
             op["status"] = "done"
-            op["result"] = {"steps": steps, "results": results, "instance": instance}
+            op["result"] = {"steps": redact(steps), "results": scrub(results, hidden), "instance": instance}
             op["updated_at"] = time.time()
         logger.info("Operation complete id=%s status=done", op_id)
     except Exception as exc:
         logger.exception("Operation failed")
         with _ops_lock:
             op["status"] = "failed"
-            op["error"] = str(exc)
+            op["error"] = scrub(str(exc), hidden)
             op["updated_at"] = time.time()
 
 
@@ -1145,7 +1170,7 @@ def create_operation():
         "status": "queued",
         "created_at": time.time(),
         "updated_at": time.time(),
-        "payload": payload
+        "payload": _stored_request(payload)
     }
     with _ops_lock:
         _ops[op_id] = op
@@ -1319,7 +1344,76 @@ def _control_redirect_refused(exc):
                     "code": "upstream_redirect"}), 502
 
 
+def _control_failure(exc):
+    """(body, status) for a Control API call that failed, or None when `exc` is something else.
+
+    The codes are the relay's. The answer never repeats the phone's body or what it was sent.
+    """
+    if isinstance(exc, ControlAuthError):
+        return {"code": "upstream_auth", "error": "the phone rejected the orchestrator's token: "
+                "ORCH_CONTROL_API_TOKEN must match API_TOKEN on the phone"}, 502
+    if isinstance(exc, requests.exceptions.Timeout):
+        return {"code": "upstream_timeout", "timeout_seconds": ORCH_API_TIMEOUT,
+                "error": f"the phone did not answer within {ORCH_API_TIMEOUT:g} s"}, 504
+    if isinstance(exc, requests.exceptions.HTTPError):
+        status = getattr(exc.response, "status_code", None)
+        return {"code": "upstream_error", "upstream_status": status,
+                "error": f"the phone answered with an error ({status})"}, 502
+    if isinstance(exc, requests.exceptions.ConnectionError):
+        return {"code": "upstream_unreachable", "error": "phone unreachable"}, 502
+    if isinstance(exc, (requests.exceptions.RequestException, ValueError)):
+        return {"code": "upstream_error", "error": "the phone's answer could not be read as JSON"}, 502
+    return None
+
+
+def _phone_audit_ids(instance_id):
+    """(owner token, lease id) of the phone's current leaseholder for an audit line; "-" where there is none."""
+    lease = _get_lease(instance_id) if _is_lease_valid(instance_id) else None
+    owner = (lease or {}).get("owner")
+    if not owner:
+        return "-", "-"
+    with _user_sessions_lock:
+        sess = _user_sessions.get(owner) or {}
+    return bp.owner_token(owner), (sess.get("lease_id") if sess.get("instance_id") == instance_id else None) or "-"
+
+
+def _phone_route(view):
+    """Wrap a `/phones/<id>/*` route: one audit line per call, and a phone that fails is a JSON answer.
+
+    Without this a phone that answered an error or garbage, refused the
+    connection or timed out was an unhandled exception: a 500 page and a
+    traceback at ERROR.
+    """
+    @functools.wraps(view)
+    def wrapped(instance_id, *args, **kwargs):
+        verb = f"{request.method} phones/{request.url_rule.rule.split('/')[3]}"
+        t0 = time.perf_counter()
+        status = 500
+        try:
+            out = view(instance_id, *args, **kwargs)
+            status = out[1] if isinstance(out, tuple) else out.status_code
+            return out
+        except ControlRedirectError:
+            status = 502
+            raise  # answered by the handler above
+        except Exception as exc:  # noqa: BLE001 - anything that is not a failed phone call is raised again
+            failure = _control_failure(exc)
+            if failure is None:
+                raise
+            body, status = failure
+            logger.error("Phone call failed instance=%s verb=%s code=%s (%s); check the phone with "
+                         "GET /phones/<id>/health, its Control API log and the api_url in its instance record",
+                         instance_id, verb, body["code"], type(exc).__name__)
+            return jsonify(body), status
+        finally:
+            owner, lease = _phone_audit_ids(instance_id)
+            _audit.record(owner=owner, lease=lease, kind="phone", verb=verb,
+                          ms=(time.perf_counter() - t0) * 1000.0, ok=status < 400)
+    return wrapped
+
+
 @app.route("/phones/<instance_id>/status", methods=["GET"])
+@_phone_route
 def phone_status(instance_id):
     inst, err = _require_instance(instance_id)
     if err:
@@ -1329,6 +1423,7 @@ def phone_status(instance_id):
 
 
 @app.route("/phones/<instance_id>/health", methods=["GET"])
+@_phone_route
 def phone_health(instance_id):
     inst, err = _require_instance(instance_id)
     if err:
@@ -1338,6 +1433,7 @@ def phone_health(instance_id):
 
 
 @app.route("/phones/<instance_id>/input", methods=["POST"])
+@_phone_route
 def phone_input(instance_id):
     inst, err = _require_instance(instance_id)
     if err:
@@ -1350,6 +1446,7 @@ def phone_input(instance_id):
 
 
 @app.route("/phones/<instance_id>/screenshot", methods=["GET"])
+@_phone_route
 def phone_screenshot(instance_id):
     inst, err = _require_instance(instance_id)
     if err:
@@ -1359,6 +1456,7 @@ def phone_screenshot(instance_id):
 
 
 @app.route("/phones/<instance_id>/jobs", methods=["POST"])
+@_phone_route
 def phone_job_submit(instance_id):
     inst, err = _require_instance(instance_id)
     if err:
@@ -1369,6 +1467,7 @@ def phone_job_submit(instance_id):
 
 
 @app.route("/phones/<instance_id>/jobs/<job_id>", methods=["GET"])
+@_phone_route
 def phone_job_poll(instance_id, job_id):
     inst, err = _require_instance(instance_id)
     if err:
@@ -1378,6 +1477,7 @@ def phone_job_poll(instance_id, job_id):
 
 
 @app.route("/phones/<instance_id>/ui", methods=["POST"])
+@_phone_route
 def phone_ui(instance_id):
     inst, err = _require_instance(instance_id)
     if err:
@@ -1389,6 +1489,7 @@ def phone_ui(instance_id):
 
 
 @app.route("/phones/<instance_id>/appium", methods=["GET"])
+@_phone_route
 def phone_appium(instance_id):
     inst, err = _require_instance(instance_id)
     if err:
@@ -1399,6 +1500,7 @@ def phone_appium(instance_id):
 
 
 @app.route("/phones/<instance_id>/vnc", methods=["GET"])
+@_phone_route
 def phone_vnc(instance_id):
     inst, err = _require_instance(instance_id)
     if err:
@@ -1409,6 +1511,7 @@ def phone_vnc(instance_id):
 
 
 @app.route("/phones/<instance_id>/logs", methods=["GET"])
+@_phone_route
 def phone_logs(instance_id):
     inst, err = _require_instance(instance_id)
     if err:
@@ -1575,6 +1678,8 @@ def _run_procedure_operation(op_id, payload):
         op["status"] = "running"
         op["updated_at"] = time.time()
 
+    # The request's passwords: replaced wherever a phone's answer or an error repeats them.
+    hidden = sent_values(payload, secrets_only=True)
     try:
         instance = _get_or_create_instance(
             payload.get("instance_id"),
@@ -1603,6 +1708,10 @@ def _run_procedure_operation(op_id, payload):
             approve=bool(payload.get("approve")),
             logger=logger,
         )
+        if hidden:
+            outcome = {**outcome, "error": scrub(outcome.get("error"), hidden), "steps": [
+                {**done, **{k: scrub(done[k], hidden) for k in ("result", "error") if k in done}}
+                for done in outcome["steps"]]}
         with _ops_lock:
             op["status"] = "done" if outcome["status"] == "done" else "failed"
             op["result"] = {"instance": instance, **outcome}
@@ -1636,7 +1745,7 @@ def create_procedure_run():
             "status": "queued",
             "created_at": time.time(),
             "updated_at": time.time(),
-            "payload": payload,
+            "payload": _stored_request(payload),
         }
     logger.info("Queued procedure id=%s surface=%s", op_id, payload.get("surface", proc.MOBILE))
 
