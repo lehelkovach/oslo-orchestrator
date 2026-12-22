@@ -551,3 +551,63 @@ class ServerWiring(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WakeHealthPresentsTheControlToken(unittest.TestCase):
+    """A phone with API_TOKEN set answers /health 200 `status: "unauthorized"`
+    to a caller without the token (Control API `auth_state`), and a Control
+    API bound beyond loopback refuses to start without one. The wake's health
+    wait sent no token, so on a real phone every wake ended `oci_unhealthy`
+    after the timeout while the phone was up (found by OSLO's local stack run,
+    scripts/mobile_stack_local_e2e.mjs step C, 2026-12-17)."""
+
+    TOKEN = "fake-control-token"
+
+    def setUp(self):
+        self._saved = (orch.ORCH_CONTROL_API_TOKEN, orch.requests.get)
+        orch.ORCH_CONTROL_API_TOKEN = self.TOKEN
+        self.seen = []
+        test = self
+
+        class Resp:
+            status_code = 200
+
+            def __init__(self, body):
+                self._body = body
+
+            def json(self):
+                return self._body
+
+        def phone_get(url, headers=None, timeout=None, **_kwargs):
+            headers = dict(headers or {})
+            test.seen.append((url, headers))
+            authed = headers.get("Authorization") == f"Bearer {test.TOKEN}"
+            return Resp({"status": "healthy" if authed else "unauthorized", "adb_connected": True,
+                         "auth": {"required": True, "presented": "Authorization" in headers, "ok": authed}})
+
+        orch.requests.get = phone_get
+        orch.set_hibernator(None)
+
+    def tearDown(self):
+        orch.ORCH_CONTROL_API_TOKEN, orch.requests.get = self._saved
+        orch.set_hibernator(None)
+
+    def test_the_servers_health_probe_sends_the_control_token(self):
+        status, body = orch.hibernator()._http_get(f"{API}/health", timeout=5)
+        self.assertEqual(status, 200)
+        self.assertEqual(self.seen[-1][1].get("Authorization"), f"Bearer {self.TOKEN}",
+                         "the wake's /health probe carried no token")
+        self.assertEqual(body["status"], "healthy")
+
+    def test_a_token_protected_phone_wakes_to_ready(self):
+        clock = Clock()
+        compute = FakeCompute({PHONE: ("cloud-phone-gapps-a1", "STOPPED")}, clock)
+        h = hib.Hibernator(
+            config=config(health_urls={"cloud-phone-gapps-a1": API}, compartment_id=COMPARTMENT),
+            compute=compute, records=lambda: [], clock=clock, sleep=clock.sleep,
+            http_get=orch.hibernator()._http_get, spawn=sync_spawn,
+        )
+        res = h.wake_host("cloud-phone-gapps-a1", hold_seconds=60)
+        self.assertEqual(res["status"], "ready",
+                         f"the wake of a phone that requires a token ended {res.get('code')}: {res.get('message')}")
+        self.assertIn("START", compute.acted())
