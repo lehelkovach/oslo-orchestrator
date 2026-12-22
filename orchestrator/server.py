@@ -2446,11 +2446,13 @@ def delete_session(owner_user_id):
         if not sess:
             return jsonify({"error": "session not found"}), 404
         # The profile stays: release is not deletion (DELETE /profiles/<owner>).
-        return jsonify({"success": True, "released": bp.public_view(sess), "profile_kept": True})
+        # `released` is a yes or no; what was released is under `session`, as for a phone.
+        return jsonify({"success": True, "released": True, "session": bp.public_view(sess), "profile_kept": True})
     sess = _release_user_session(owner_user_id)
     if not sess:
         return jsonify({"error": "session not found"}), 404
-    return jsonify({"success": True, "session": sess, "released": sess})
+    # `released` is a yes or no (OSLO reads `release.released === true`); the session it released is `session`.
+    return jsonify({"success": True, "session": sess, "released": True})
 
 
 # ==========================================================================
