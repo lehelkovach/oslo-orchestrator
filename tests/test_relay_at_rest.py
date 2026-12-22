@@ -72,7 +72,8 @@ def post_ok(case, url, body, headers):
 def wait_done(case, base_url, kind, op_id, timeout=15):
     deadline = time.time() + timeout
     while time.time() < deadline:
-        record = requests.get(f"{base_url}/{kind}/{op_id}", headers=AUTH, timeout=5).json()
+        record = requests.get(f"{base_url}/{kind}/{op_id}", headers=AUTH, timeout=5,
+                              params={"owner_user_id": OWNER_A}).json()  # the runs here are made for OWNER_A
         if record["status"] not in ("queued", "running"):
             return record
         time.sleep(0.05)
@@ -161,9 +162,9 @@ class KeyByKeyTypingStaysOutOfTheLogs(base.RealOrchestratorCase):
         for code in codes["phones-jobs"]:
             post_ok(self, f"{base_url}/phones/{inst}/jobs",
                     {"type": "device_input", "payload": {"type": "key", "keycode": code}}, AUTH)
-        op = post_ok(self, f"{base_url}/operations", {"instance_id": inst, "steps": [
+        op = post_ok(self, f"{base_url}/operations", {"instance_id": inst, "owner_user_id": OWNER_A, "steps": [
             {"action": "key", "keycode": code} for code in codes["operation"] + [66]]}, AUTH).json()["operation_id"]
-        post_ok(self, f"{base_url}/procedures", {"instance_id": inst, "sync": True, "steps": [
+        post_ok(self, f"{base_url}/procedures", {"instance_id": inst, "owner_user_id": OWNER_A, "sync": True, "steps": [
             {"action": "key", "keycode": code} for code in codes["procedure"] + [4]]}, AUTH)
         self.assertEqual(wait_done(self, base_url, "operations", op)["status"], "done")
 
@@ -210,7 +211,7 @@ class ShellCommandsStayOutOfTheLogs(base.RealOrchestratorCase):
         for name in ("phones-jobs", "phones-jobs-broadcast"):
             post_ok(self, f"{base_url}/phones/{inst}/jobs",
                     {"type": "adb_shell", "payload": {"command": commands[name]}}, AUTH)
-        post_ok(self, f"{base_url}/procedures", {"instance_id": inst, "sync": True, "steps": [
+        post_ok(self, f"{base_url}/procedures", {"instance_id": inst, "owner_user_id": OWNER_A, "sync": True, "steps": [
             {"action": "shell", "command": commands["procedure-shell"]}]}, AUTH)
         post_ok(self, f"{api}/adb/shell", {"command": commands["relay-adb-shell"]}, ticket)
 
@@ -280,7 +281,8 @@ class StoredRecordsHoldNoPassword(base.PhoneRelayCase):
         seen, statuses = [], []
         deadline = time.time() + 15
         while time.time() < deadline:
-            r = requests.get(f"{self.h.base}/{kind}/{op_id}", headers=self.h.headers(), timeout=5)
+            r = requests.get(f"{self.h.base}/{kind}/{op_id}", headers=self.h.headers(), timeout=5,
+                             params={"owner_user_id": OWNER_A})
             self.assertEqual(r.status_code, 200, r.text)
             seen.append(r.text)
             statuses.append(r.json()["status"])
@@ -301,7 +303,7 @@ class StoredRecordsHoldNoPassword(base.PhoneRelayCase):
 
     def test_a_login_operation_never_returns_or_keeps_its_password(self):
         queued = requests.post(f"{self.h.base}/operations", headers=self.h.headers(), timeout=5, json={
-            "instance_id": self.inst, "operation": "login", "app_package": "com.fake.app",
+            "instance_id": self.inst, "owner_user_id": OWNER_A, "operation": "login", "app_package": "com.fake.app",
             "login": {"username": FAKE_USER, "password": FAKE_PASS}})
         self.assertEqual(queued.status_code, 202, queued.text)
         op_id = queued.json()["operation_id"]
@@ -321,7 +323,7 @@ class StoredRecordsHoldNoPassword(base.PhoneRelayCase):
 
     def test_an_operation_with_steps_never_returns_or_keeps_its_typed_text(self):
         queued = requests.post(f"{self.h.base}/operations", headers=self.h.headers(), timeout=5, json={
-            "instance_id": self.inst, "steps": [
+            "instance_id": self.inst, "owner_user_id": OWNER_A, "steps": [
                 {"action": "sleep_ms", "duration": 400},
                 {"action": "input_text", "text": FAKE_TYPED},
                 {"action": "tap", "x": 5, "y": 6}]})
@@ -336,7 +338,7 @@ class StoredRecordsHoldNoPassword(base.PhoneRelayCase):
         self.assertEqual(final["payload"]["steps"][2], {"action": "tap", "x": 5, "y": 6})
 
     def test_a_procedure_login_never_returns_or_keeps_its_password(self):
-        body = {"instance_id": self.inst, "app_package": "com.fake.app",
+        body = {"instance_id": self.inst, "owner_user_id": OWNER_A, "app_package": "com.fake.app",
                 "login": {"username": FAKE_USER, "password": FAKE_PASS}}
         # sync: the finished record is the answer to the POST itself.
         done = requests.post(f"{self.h.base}/procedures", headers=self.h.headers(), timeout=15,
@@ -360,7 +362,7 @@ class StoredRecordsHoldNoPassword(base.PhoneRelayCase):
 
     def test_a_procedure_with_steps_never_returns_or_keeps_its_typed_text(self):
         queued = requests.post(f"{self.h.base}/procedures", headers=self.h.headers(), timeout=5, json={
-            "instance_id": self.inst, "steps": [
+            "instance_id": self.inst, "owner_user_id": OWNER_A, "steps": [
                 {"action": "wait", "duration_ms": 400},
                 {"action": "type", "text": FAKE_TYPED},
                 {"action": "key", "keycode": 66},
@@ -386,7 +388,7 @@ class StoredRecordsHoldNoPassword(base.PhoneRelayCase):
 
     def test_a_phone_that_echoes_the_password_does_not_put_it_in_the_record(self):
         self.echo = True
-        login = {"instance_id": self.inst, "app_package": "com.fake.app",
+        login = {"instance_id": self.inst, "owner_user_id": OWNER_A, "app_package": "com.fake.app",
                  "login": {"username": FAKE_USER, "password": FAKE_PASS}}
         op_id = requests.post(f"{self.h.base}/operations", headers=self.h.headers(), timeout=5,
                               json={**login, "operation": "login"}).json()["operation_id"]
@@ -423,7 +425,8 @@ class AFailedOperationsErrorHoldsNoPassword(base.PhoneRelayCase):
 
         self.stub_app.before_request(broken)
         op_id = requests.post(f"{self.h.base}/operations", headers=self.h.headers(), timeout=5, json={
-            "instance_id": self.pa["session"]["instance_id"], "operation": "login", "app_package": FAKE_PASS,
+            "instance_id": self.pa["session"]["instance_id"], "owner_user_id": OWNER_A, "operation": "login",
+            "app_package": FAKE_PASS,
             "login": {"username": FAKE_USER, "password": FAKE_PASS}}).json()["operation_id"]
         final = wait_done(self, self.h.base, "operations", op_id)
         self.assertEqual(final["status"], "failed", final)
@@ -437,11 +440,11 @@ class NothingTypedIsInTheStateFile(base.RealOrchestratorCase):
     def test_a_finished_login_leaves_no_password_on_disk(self):
         base_url = self.start()
         lease, _, inst = lease_on(self, base_url)
-        login = {"instance_id": inst, "app_package": "com.fake.app",
+        login = {"instance_id": inst, "owner_user_id": OWNER_A, "app_package": "com.fake.app",
                  "login": {"username": FAKE_USER, "password": FAKE_PASS}}
         op = post_ok(self, f"{base_url}/operations", {**login, "operation": "login"}, AUTH).json()["operation_id"]
         post_ok(self, f"{base_url}/procedures", {**login, "sync": True}, AUTH)
-        post_ok(self, f"{base_url}/procedures", {"instance_id": inst, "sync": True, "steps": [
+        post_ok(self, f"{base_url}/procedures", {"instance_id": inst, "owner_user_id": OWNER_A, "sync": True, "steps": [
             {"action": "type", "text": FAKE_TYPED}]}, AUTH)
         self.assertEqual(wait_done(self, base_url, "operations", op)["status"], "done")
         self.stop_and_read_output()
@@ -733,8 +736,9 @@ class RefusedStepsStayOutOfTheLogs(base.RealOrchestratorCase):
         _, _, inst = lease_on(self, base_url)
         sent = {"type": "fake-typed-05-type-refuse", "shell": "input text fake-typed-05-shell-refuse"}
         for action, field in (("type", "text"), ("shell", "command")):
-            r = post_ok(self, f"{base_url}/procedures", {"instance_id": inst, "sync": True, "steps": [
-                {"action": action, field: sent[action]}]}, AUTH)
+            r = post_ok(self, f"{base_url}/procedures", {
+                "instance_id": inst, "owner_user_id": OWNER_A, "sync": True,
+                "steps": [{"action": action, field: sent[action]}]}, AUTH)
             self.assertEqual(r.json()["status"], "failed", r.text)
         served = requests.get(base_url + "/logs?n=4000", headers=AUTH, timeout=5)
         printed = self.stop_and_read_output()
