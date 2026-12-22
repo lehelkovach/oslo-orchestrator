@@ -46,6 +46,20 @@ repeats it: `step 0 (type on mobile) failed: cannot type <redacted> into the
 field`. A step that raises is logged the same way as one line with the
 exception's class, without a traceback.
 
+An operation or a procedure that fails before or outside a step (no phone, a
+phone that answers an error, a step that is not valid) is one ERROR line with
+its id and the exception's class, and no traceback:
+`Operation failed id=<id> (ValueError); the reason is in its record, GET
+/operations/<id>`, `Procedure failed id=<id> (StepValidationError); …`. A
+traceback ends with the exception's message, which can repeat what the call
+sent (text where a key code belongs, an unknown action, the phone's URL). The
+record keeps the message, with the request's passwords replaced.
+
+A call that `POST /operations` or `POST /procedures` refuses for the phone it
+names is one WARNING line with the caller's own owner token and the code:
+`Refused an operation for owner token=<token or -> code=phone_not_found; …`.
+It never holds the instance, lease or owner that was named.
+
 **Query strings.** The access log (werkzeug's request line) and the
 `Control GET` line keep parameter names and hide values:
 `"GET /relay/phone/ui/dump?text=[redacted]&n=[redacted] HTTP/1.1" 200`. Under

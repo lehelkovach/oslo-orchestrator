@@ -37,6 +37,17 @@ class UserSessionTests(unittest.TestCase):
         self.assertEqual(gone.status_code, 200)
         self.assertEqual(self.client.get("/sessions/alice").status_code, 404)
 
+    def test_release_answers_yes_beside_the_session_it_released(self):
+        """`released` is read as a yes or no (OSLO: `release.released === true`); the session is under `session`."""
+        sess = self.client.post("/sessions", json={"owner_user_id": "alice", "ttl_seconds": 30}).get_json()["session"]
+        body = self.client.delete("/sessions/alice").get_json()
+        self.assertIs(body["released"], True)
+        self.assertIs(body["success"], True)
+        self.assertEqual(body["session"]["instance_id"], sess["instance_id"])
+        self.assertEqual(body["session"]["lease_id"], sess["lease_id"])
+        again = self.client.delete("/sessions/alice")
+        self.assertEqual((again.status_code, again.get_json()), (404, {"error": "session not found"}))
+
     def test_second_owner_409_when_full(self):
         orch.ORCH_MAX_INSTANCES = 1
         first = self.client.post("/sessions", json={"owner_user_id": "alice", "ttl_seconds": 30})

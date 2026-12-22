@@ -117,7 +117,9 @@ something that is not JSON, refuses the connection or does not answer in
 `ORCH_API_TIMEOUT` gets a JSON answer with a code (`upstream_error`,
 `upstream_unreachable`, `upstream_timeout`, `upstream_auth`), `ok=false` in the
 audit line and one ERROR line naming the instance, the verb and the code;
-never the phone's body, what was sent, or a traceback.
+never the phone's body, what was sent, or a traceback. An operation or a
+procedure that fails is one ERROR line too, with its id and the exception's
+class (`Operation failed id=<id> (HTTPError)`); the reason is in its record.
 
 ### Containers accept the orchestrator only
 
@@ -317,8 +319,69 @@ Not built, said plainly:
   know (no `ORCH_STATE_DB`, or a lost one) and that is older than
   `ORCH_OCI_ORPHAN_TTL` is terminated at start-up with its boot volume, and its
   owner's data with it. That clean-up is a cost guard; set `ORCH_STATE_DB`.
-- `POST /operations` and `POST /procedures` pick an idle phone, or the one named
-  by `instance_id`, without an owner, a lease or the tenancy check.
+- A run made with no owner (`POST /operations` or `POST /procedures` without
+  `owner_user_id`) leaves no tenancy record: what it typed on a phone that was
+  nobody's goes to the next owner who leases that phone. See
+  [below](#operations-and-procedures-whose-phone-a-run-may-use).
+
+## Operations and procedures: whose phone a run may use
+
+`POST /operations` and `POST /procedures` make a phone do things: taps, typed
+text, a login with a password. Until 2026-12-22 they chose the phone with no
+owner, lease or tenancy check: a call could name any instance, and a call that
+named nothing took whichever phone was idle, whoever's state was on it. The
+rule now:
+
+| The call names | It runs on | Otherwise |
+|---|---|---|
+| an owner (`owner_user_id`; also `owner`, `user_id`, as on `POST /sessions`) | the phone that owner holds a lease on (`POST /sessions`, or the raw `POST /instances/<id>/lease`) | `409 {"code": "no_lease"}`: lease first |
+| an owner and `instance_id` or `lease_id` (the `lease_id` of the owner's phone session) | that phone, if it is leased to that owner | `404 {"code": "phone_not_found"}` |
+| no owner, and `instance_id` | that phone, if it is nobody's: not leased, and no owner's state on it (never leased, or reset since) | `404 {"code": "phone_not_found"}` |
+| no owner, and `lease_id` | nothing: a lease is an owner's | `404 {"code": "phone_not_found"}` |
+| no owner and no phone | an idle phone that is nobody's, else a new one | the run fails when the pool has no room (`status: "failed"`) |
+
+- **Another owner's phone reads like no phone.** Naming an instance or a lease
+  that is leased to someone else, or that still carries someone else's state,
+  gets the same `404` body as naming one that does not exist. The answer and
+  the log line (`Refused an operation for owner token=<the caller's owner
+  token, or -> code=phone_not_found`) name the caller's own owner and the
+  code, never the instance, lease, owner or address that was named.
+- **A refused call leaves nothing behind.** The refusal is the answer to the
+  `POST`; nothing is queued, no record is stored, no phone is started. A
+  queued run looks again when it starts, so a lease that ended in between
+  ends the run as `failed` with nothing sent to a phone.
+- **An owner's idle phone is not used without a lease**, by that owner
+  either: an owner who released their phone leases it again first (and gets
+  the same phone back, see [Saved state](#saved-state-where-an-owners-data-lives)).
+- **An address in the body steers nothing.** `api_url` and `adb_connect` in
+  the request are not read.
+- **The record of a run made for an owner is read by naming that owner**:
+  `GET /operations/<id>?owner_user_id=<owner>` (the same for `/procedures`).
+  Without the owner, or with another one, the answer is the `404` of a run
+  that does not exist. The record carries `owner_user_id`. A run made with no
+  owner is read by its id alone, as before.
+
+What this is and is not:
+
+- The owner in the body is the caller's statement of whom it is acting for,
+  like the owner on `POST /sessions`. The orchestrator token is still the
+  only credential on these routes. The rule keeps a call made for one owner
+  off another owner's phone; it does not stop a holder of the orchestrator
+  token from naming the other owner. A ticket is the per-owner credential,
+  and these two routes do not take one.
+- A run with no owner still works on a phone that is nobody's, because that is
+  what every caller sent before this rule. It records no tenancy, so what it
+  leaves on the phone is there for the next owner who leases it. Making such
+  a run mark the phone as used, or refusing runs with no owner, is not done.
+- A procedure that only has `web`, `chrome` or `console` steps still needs a
+  phone under the rule above, as it did before; those surfaces are reached
+  through one driver URL for every owner and are not isolated per owner here.
+- `POST /procedures/validate` with an `instance_id` checks the steps and sends
+  nothing to the phone. It does not check whose the phone is: it answers
+  `404 instance not found` only for an id that does not exist, and it counts
+  as activity for hibernation (a hibernated host is started).
+- The `/phones/<id>/*` routes still route by a caller-supplied instance id
+  unless `ORCH_REQUIRE_TICKETS=1` (above).
 
 ## Per-owner volumes: phone /data and browser profiles
 
@@ -453,6 +516,14 @@ the volume. Camera (Cuttlefish) leases are unchanged.
 two-owner gate through a live orchestrator in mock mode, a real-process
 restart, an optional real-Chromium check, and a negative control that proves
 the detector fires on a shared browser). Both run in `./scripts/run-tests.sh`.
+
+Operations and procedures: `tests/test_operations_owner.py` (suite
+`operations-owner`): owner B naming owner A's instance, A's lease or nothing;
+an idle phone that carries A's state, with and without room in the pool; A's
+own call; a lease that ended before a queued run started; who reads a run's
+record; that no answer, log line or audit line of a refusal holds A's owner id,
+owner token, lease, ticket, instance or address; a caller that names no
+owner; and the gap above, pinned. Mock phones behind a recording stub.
 
 Saved state: `tests/test_saved_state.py` (suite `saved-state`): the same owner
 finds a marker again after a release and a new lease, another owner does not and
