@@ -86,10 +86,17 @@ runtime, or provisions one, and leases it to the user.
 {"success": true, "created": true, "session": {
   "owner_user_id": "alice", "instance_id": "...", "api_url": "http://127.0.0.1:8080",
   "adb_connect": "127.0.0.1:5555", "runtime": "redroid", "purpose": "automation",
-  "ttl_seconds": 3600, "name": "...", "gapps": true, "ingest": null}}
+  "ttl_seconds": 3600, "name": "...", "gapps": true, "ingest": null, "saved_state": "new"}}
 ```
 
-`201` when a session was created, `200` when renewed. For `camera` sessions,
+`201` when a session was created, `200` when renewed.
+
+`saved_state` says what the lease started on: `"resumed"` when the owner's
+earlier data is behind it (their own volume already existed, or this phone last
+served them and was not reset since), `"new"` when nothing of theirs is. It is
+what the orchestrator's records say, not a reading of the phone. A renewal
+keeps the value the lease got when it was created
+([isolation.md](../isolation.md#saved-state-where-an-owners-data-lives)). For `camera` sessions,
 `ingest` tells you where to publish:
 
 ```json
@@ -113,9 +120,23 @@ terminated), `500 oci_auth` / `oci_config` / `oci_sdk_missing`.
 
 **Tenant isolation.** An instance remembers the last owner who leased it. It
 is refused to a different owner unless a reset was recorded after that use.
-No endpoint records a reset yet, so in practice an instance serves only the
-first owner who held it until the orchestrator restarts. Other owners get
-`409 phone not clean`.
+An owner who comes back gets the phone that holds their data, before any other
+idle one. A different owner gets another phone: an idle one nobody's data is
+on, or a new one when the pool has room. Without room they get
+`409 phone not clean`. No endpoint records a reset yet, so with per-instance
+data a phone serves only its first owner until it is deleted
+(`DELETE /instances/<id>`); with `ORCH_PHONE_DATA=per_user` the phone is
+reused and each owner's data is their own volume.
+
+**New phones and Google accounts.** A phone the orchestrator started from an
+image (`redroid` or `oci` mode, or `ORCH_PHONE_PROVIDER=oci`) is asked
+`GET /apps/play/status` before an owner who has nothing on it gets it. If it
+reports a signed-in Google account, or cannot answer, the lease is refused with
+`409 phone not clean` (the sign-in came with the image and belongs to somebody
+else) and no lease is taken. If its host is hibernated the answer is the usual
+`503 waking` and the phone is asked on the retry. `ORCH_IMAGE_ACCOUNT_GUARD=off`
+turns the check off. Mock records and phones on a per-owner volume are not
+asked.
 
 ### Other session endpoints
 
@@ -139,8 +160,8 @@ first owner who held it until the orchestrator restarts. Other owners get
 |---|---|---|
 | `GET /instances` | | List of instance records |
 | `POST /instances` | `{"purpose"}` or `{"runtime"}` | `201` with the new record; `400` bad purpose; `409` when a limit is reached or a golden image ID is missing |
-| `DELETE /instances/<id>` | | `redroid` mode: runs `redroid-up.sh --down` (deletes the container's data). `oci` mode: terminates the VM. `mock`: forgets it. A `provider: "oci"` instance: terminates the Compute instance with its boot volume (`502 oci_error` with the service code if OCI refuses; the record then stays). |
-| `POST /instances/<id>/lease` | `{"owner": "default", "ttl_seconds": 300}` | `{"success", "instance_id", "owner", "ttl_seconds"}`; `409` if leased by another owner (the same owner renews); `400` if TTL < 10; `503 waking` while a hibernated host starts |
+| `DELETE /instances/<id>` | | `redroid` mode: runs `redroid-up.sh --down` (deletes the container's data). `oci` mode: terminates the VM. `mock`: forgets it. A `provider: "oci"` instance: terminates the Compute instance with its boot volume (`502 oci_error` with the service code if OCI refuses; the record then stays). A session on the instance is released first (its lease, tickets and streams end); with `ORCH_PHONE_DATA=per_user` the owner's volume is closed and kept. |
+| `POST /instances/<id>/lease` | `{"owner": "default", "ttl_seconds": 300}` | `{"success", "instance_id", "owner", "ttl_seconds"}`; `409` if leased by another owner (the same owner renews); `409 {"code": "phone_not_clean"}` if the instance carries another owner's data, or is a new phone whose image carries a Google account; `400` if TTL < 10; `503 waking` while a hibernated host starts |
 | `DELETE /instances/<id>/lease` | | `{"success", "instance_id"}` |
 
 An instance record contains `id`, `name`, `api_url`, `adb_connect`, `mode`,

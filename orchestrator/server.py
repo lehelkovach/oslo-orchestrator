@@ -192,6 +192,11 @@ ORCH_QUOTA_PHONE_GB = float(os.environ.get("ORCH_QUOTA_PHONE_GB", "8"))
 ORCH_QUOTA_BROWSER_GB = float(os.environ.get("ORCH_QUOTA_BROWSER_GB", "1"))
 ORCH_HOST_MIN_FREE_GB = float(os.environ.get("ORCH_HOST_MIN_FREE_GB", "10"))
 ORCH_VOLUME_SAMPLE_SECONDS = int(os.environ.get("ORCH_VOLUME_SAMPLE_SECONDS", "300"))
+# A phone started from a shared image (a golden image, ORCH_OCI_IMAGE_ID, a
+# container image) is asked whether a Google account is signed in before its
+# first owner gets it, and refused if one is: that sign-in came with the image
+# and belongs to somebody else. On unless set to off / 0 / false / no.
+ORCH_IMAGE_ACCOUNT_GUARD = os.environ.get("ORCH_IMAGE_ACCOUNT_GUARD", "on")
 ORCH_CHROME_RUNTIME = os.environ.get("ORCH_CHROME_RUNTIME", "")
 ORCH_CHROME_BIN = os.environ.get("ORCH_CHROME_BIN", "")
 ORCH_CHROME_IMAGE = os.environ.get("ORCH_CHROME_IMAGE", "")
@@ -379,6 +384,14 @@ def can_lease_to(instance_id, owner):
     return ok
 
 
+def holds_state_of(instance_id, owner):
+    """Is `owner`'s Android state still on this instance (its last tenant, no reset since)?"""
+    with _instance_tenancy_lock:
+        entry = dict(_instance_tenancy.get(instance_id) or {})
+    return bool(owner) and entry.get("last_owner") == owner and \
+        (entry.get("reset_at") or 0) <= (entry.get("last_used_at") or 0)
+
+
 def _clear_lease(instance_id):
     with _leases_lock:
         _leases.pop(instance_id, None)
@@ -513,6 +526,59 @@ def _assert_phone_usable(health, api_url):
             f"phone at {api_url} reports status={health.get('status')} for this token — "
             "ORCH_CONTROL_API_TOKEN must match API_TOKEN on the phone"
         )
+
+
+class PhoneWaking(Exception):
+    """The phone's host is hibernated and is being started; `response` is the answer to give (503 waking)."""
+
+    def __init__(self, response):
+        super().__init__("the phone's host is waking")
+        self.response = response
+
+
+def _image_account_guard_on():
+    return (ORCH_IMAGE_ACCOUNT_GUARD or "on").strip().lower() not in {"off", "0", "false", "no"}
+
+
+def _assert_no_image_account(inst):
+    """Refuse a phone that reaches a new owner with a Google account already signed in.
+
+    Called when the phone holds nothing of the owner about to get it (it is
+    new, or was reset). Whatever account is on it then came with the image it
+    started from, or survived the reset. The phone's `GET /apps/play/status`
+    says whether one is present, never which. A phone that cannot answer is
+    refused too: the guard fails closed.
+    """
+    if not _image_account_guard_on() or not inst.get("gapps"):
+        return
+    if inst.get("mode") == "mock" and not inst.get("provider"):
+        return  # a mock record has no phone behind it
+    gate = _wake_gate(inst.get("id"))
+    if gate is not None:
+        # A stopped phone cannot answer. It is being started; the caller's
+        # retry asks it. No lease is taken before the phone could be asked.
+        raise PhoneWaking(gate)
+    try:
+        status = _control_get(inst["api_url"], "/apps/play/status", instance=inst)
+        signed_in = status.get("google_account") if isinstance(status, dict) else None
+        if not isinstance(signed_in, bool):
+            raise ValueError("the answer carries no google_account")
+    except Exception as exc:  # noqa: BLE001 - any failure to ask is the same refusal
+        logger.error("Instance %s could not say whether a Google account is signed in (%s); not handed over. "
+                     "Check the phone's Control API (GET /apps/play/status), or set ORCH_IMAGE_ACCOUNT_GUARD=off "
+                     "on a host that serves one owner", inst.get("id"), type(exc).__name__)
+        raise RuntimeError("phone not clean: could not confirm that this new phone carries no signed-in Google "
+                           "account from the image it started from; refusing to hand it over") from exc
+    if signed_in:
+        logger.error("Instance %s started with a Google account already signed in; not handed over. Rebuild the "
+                     "phone image from a phone with no account signed in, then delete this instance", inst.get("id"))
+        raise RuntimeError("phone not clean: this phone started from an image that carries a signed-in Google "
+                           "account; refusing to hand it over")
+    inst["image_check"] = {"at": time.time(), "google_account": False,
+                           "gapps_ready": bool((status.get("gapps") or {}).get("ready"))}
+    _save_instance(inst)
+    logger.info("Instance %s carries no Google account from its image (gapps_ready=%s)",
+                inst.get("id"), inst["image_check"]["gapps_ready"])
 
 
 def _runtime_for_mode(mode=None):
@@ -737,13 +803,22 @@ def _golden_image_for(runtime):
     return ORCH_CUTTLEFISH_GOLDEN_IMAGE_ID or ORCH_GOLDEN_IMAGE_ID
 
 
-def _find_idle_instance(runtime):
+def _find_idle_instance(runtime, owner=None):
+    """An idle instance of this runtime, or None.
+
+    With an `owner`: the phone that still holds that owner's state comes
+    first (it is where their data is), then one this owner may take, and only
+    then one that carries another tenant's state (the caller refuses it).
+    """
     h = hibernator()
     with _instances_lock:
         free = [i for i in _instances.values()
                 if i.get("runtime") == runtime and not _is_lease_valid(i["id"])]
         # A host that is up beats one that would have to be woken first.
         free.sort(key=lambda i: h.is_asleep(i))
+        if owner is not None:
+            free.sort(key=lambda i: 0 if holds_state_of(i["id"], owner)
+                      else 1 if can_lease_to(i["id"], owner) else 2)
         if free:
             free[0]["last_used"] = time.time()
             return free[0]
@@ -862,6 +937,14 @@ def _check_capacity(runtime):
             )
 
 
+def _has_room(runtime):
+    try:
+        _check_capacity(runtime)
+    except RuntimeError:
+        return False
+    return True
+
+
 def _provision_instance(purpose=None, runtime=None, data_dir=None, data_source=None, owner=None):
     if is_browser_request(purpose, runtime):
         raise ValueError("browser leases go through POST /sessions with purpose=browser")
@@ -935,7 +1018,12 @@ def _get_or_create_instance(instance_id=None, purpose=None, runtime=None, provis
         logger.info("Using requested instance id=%s runtime=%s", inst["id"], runtime)
         return inst
 
-    idle = _find_idle_instance(runtime)
+    idle = _find_idle_instance(runtime, owner=owner)
+    if idle and owner is not None and provision and not can_lease_to(idle["id"], owner) and _has_room(runtime):
+        # Every idle phone carries another tenant's state and there is room
+        # for a new one. Without room the caller refuses the idle one.
+        logger.info("Idle %s instances carry other tenants' state; provisioning a clean one", runtime)
+        idle = None
     if idle:
         logger.info("Reusing idle %s instance id=%s name=%s", runtime, idle["id"], idle["name"])
         return idle
@@ -1102,6 +1190,21 @@ def create_instance():
     return jsonify(inst), 201
 
 
+def _vacate_instance(instance_id):
+    """The phone is going away: end the session on it and close its owner's /data volume.
+
+    The lease, its tickets and streams end with the session. The volume is
+    closed, never deleted (DELETE /volumes/<owner>/<kind> does that).
+    """
+    with _user_sessions_lock:
+        holders = [o for o, sess in _user_sessions.items() if sess.get("instance_id") == instance_id]
+    for owner in holders:
+        _release_user_session(owner)
+    _detach_instance_id(instance_id)
+    if holders:
+        logger.info("Instance %s deleted under a session; the session was released", instance_id)
+
+
 @app.route("/instances/<instance_id>", methods=["DELETE"])
 def delete_instance(instance_id):
     with _instances_lock:
@@ -1113,12 +1216,14 @@ def delete_instance(instance_id):
             oci_provider().terminate(inst.get("instance_ocid"))
         except ocp.ProviderError as exc:
             return jsonify({"error": str(exc), "code": exc.code, **exc.extra}), exc.status
+        _vacate_instance(instance_id)
         with _instances_lock:
             _instances.pop(instance_id, None)
         _persist("instances", instance_id, None)
         _clear_lease(instance_id)
         return jsonify({"success": True, "message": "OCI phone instance terminated"}), 200
     if inst.get("mode") == "redroid" and inst.get("name"):
+        _vacate_instance(instance_id)
         try:
             subprocess.check_call(
                 [ORCH_REDROID_UP_SCRIPT, "--name", inst["name"], "--down"],
@@ -1132,6 +1237,7 @@ def delete_instance(instance_id):
         return jsonify({"success": True, "message": "redroid container removed"}), 200
 
     if inst.get("mode") != "oci":
+        _vacate_instance(instance_id)
         with _instances_lock:
             _instances.pop(instance_id, None)
         _persist("instances", instance_id, None)
@@ -1141,6 +1247,7 @@ def delete_instance(instance_id):
         _terminate_instance(inst.get("instance_ocid"))
     except Exception as exc:
         return jsonify({"error": str(exc)}), 500
+    _vacate_instance(instance_id)
     with _instances_lock:
         _instances.pop(instance_id, None)
     _persist("instances", instance_id, None)
@@ -1161,6 +1268,21 @@ def lease_instance(instance_id):
                         "code": "use_sessions"}), 409
     if _is_lease_valid(instance_id) and not _is_lease_valid(instance_id, owner=owner):
         return jsonify({"error": "instance already leased"}), 409
+    # The same two refusals POST /sessions makes: a phone that carries another
+    # tenant's state, and a new phone whose image carries a Google account.
+    allowed, why = lease_decision(instance_id, owner)
+    if not allowed:
+        logger.warning("Refused a raw lease of instance=%s: %s", instance_id, why)
+        return jsonify({"error": f"phone not clean: {why}", "code": "phone_not_clean"}), 409
+    with _instances_lock:
+        inst = _instances.get(instance_id)
+    if inst is not None and not holds_state_of(instance_id, owner):
+        try:
+            _assert_no_image_account(inst)
+        except PhoneWaking as exc:
+            return exc.response
+        except RuntimeError as exc:
+            return jsonify({"error": str(exc), "code": "phone_not_clean"}), 409
     _set_lease(instance_id, owner, ttl)
     # A hibernated host is started now; the lease is held while it wakes and
     # the same owner polls this route until it answers 200.
@@ -1867,7 +1989,7 @@ def _acquire_user_session(owner_user_id, ttl_seconds=3600, provision=True, purpo
         _detach_instance_id(detach_after)
 
     if per_user:
-        inst = _acquire_per_user_instance(owner_user_id, purpose, runtime, provision)
+        inst, resumed = _acquire_per_user_instance(owner_user_id, purpose, runtime, provision)
     else:
         inst = _get_or_create_instance(purpose=purpose, runtime=runtime, provision=provision,
                                        owner=owner_user_id)
@@ -1886,8 +2008,15 @@ def _acquire_user_session(owner_user_id, ttl_seconds=3600, provision=True, purpo
                 "Refused instance=%s to owner=%s: %s", inst["id"], owner_user_id, why
             )
             raise RuntimeError(f"phone not clean: {why}")
+        resumed = holds_state_of(inst["id"], owner_user_id)  # read before the lease records this use
+        if not resumed:
+            _assert_no_image_account(inst)
     _set_lease(inst["id"], owner_user_id, ttl_seconds)
     sess = _session_from_instance(owner_user_id, inst, ttl_seconds, purpose)
+    # What this lease starts on: the owner's earlier data ("resumed": their
+    # volume existed, or this phone last served them and was not reset since),
+    # or nothing of theirs ("new"). A renewal keeps what the lease said.
+    sess["saved_state"] = "resumed" if resumed else "new"
     if per_user:
         sess["data"] = {"source": "user_volume", "kind": uv.KIND_PHONE,
                         "owner_token": bp.owner_token(owner_user_id)}
@@ -1897,14 +2026,17 @@ def _acquire_user_session(owner_user_id, ttl_seconds=3600, provision=True, purpo
         _user_sessions[owner_user_id] = sess
     _persist("user_sessions", owner_user_id, sess)
     logger.info(
-        "Acquired session owner=%s instance=%s runtime=%s purpose=%s",
-        owner_user_id, inst["id"], sess["runtime"], purpose,
+        "Acquired session owner=%s instance=%s runtime=%s purpose=%s saved_state=%s",
+        owner_user_id, inst["id"], sess["runtime"], purpose, sess["saved_state"],
     )
     return sess, True
 
 
 def _acquire_per_user_instance(owner_user_id, purpose, runtime, provision):
     """Pick or provision an instance and give it this owner's /data volume.
+
+    Returns (instance, resumed): `resumed` is whether the owner's volume was
+    already there (their saved state) or was created for this lease.
 
     The volume is opened only once a slot is known to exist, so a request
     refused for capacity allocates nothing. Any refusal afterwards closes the
@@ -1941,7 +2073,7 @@ def _acquire_per_user_instance(owner_user_id, purpose, runtime, provision):
         if not allowed:
             logger.warning("Refused instance=%s to owner token=%s: %s", inst["id"], token, why)
             raise RuntimeError(f"phone not clean: {why}")
-        return inst
+        return inst, not vol["created"]
     except Exception:
         src = (inst or {}).get("data_source") or {}
         if inst is not None and src.get("owner_token") == token and src.get("attached"):
@@ -2014,6 +2146,8 @@ def create_session():
         )
     except bp.LeaseError as exc:  # includes user_volumes.VolumeError (507 host_disk_low, ...)
         return jsonify({"error": str(exc), "code": exc.code, **(getattr(exc, "extra", None) or {})}), exc.status
+    except PhoneWaking as exc:  # a new phone on a hibernated host: started first, asked on the retry
+        return exc.response
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
     except ocp.ProviderError as exc:  # oci_cap 429, oci_error 502, oci_timeout / oci_unhealthy 504

@@ -177,6 +177,23 @@ class SameOwnerPerInstanceData(Base):
         self.assertEqual(a_again.get("saved_state"), "resumed")
 
 
+    def test_local_redroid_containers_each_owner_returns_to_their_own(self):
+        calls = self.fake_containers()
+        phone = PhoneAnswers(google_account=False)
+        orch._control_get = phone
+        a = self.session(self.phone(OWNER_A))
+        b = self.session(self.phone(OWNER_B))
+        self.assertNotEqual(a["name"], b["name"], "two owners, two containers")
+        started = len(calls)
+        self.release(OWNER_A)
+        self.release(OWNER_B)
+        self.assertEqual(self.session(self.phone(OWNER_B))["instance_id"], b["instance_id"])
+        again = self.session(self.phone(OWNER_A))
+        self.assertEqual((again["instance_id"], again.get("saved_state")), (a["instance_id"], "resumed"))
+        self.assertEqual(len(calls), started, "no container was started, stopped or removed in between")
+        self.assertEqual(len(phone.asked()), 2, "each new container was asked once, before its first owner")
+
+
 class OciBase(unittest.TestCase):
     """ORCH_PHONE_PROVIDER=oci against the fake OCI client; the phone's own answers are stubbed."""
 
@@ -287,6 +304,22 @@ class OciPhoneSavedState(OciBase):
         self.assertEqual(self.world["instances"][vm].lifecycle_state, "RUNNING")
 
 
+    def test_known_gap_a_restart_that_forgot_the_phone_terminates_it_with_the_owners_state(self):
+        """Not release, expiry or kill: the boot-time orphan clean-up (a cost guard).
+
+        With ORCH_STATE_DB unset or lost, a restarted orchestrator does not know
+        its phones; one older than ORCH_OCI_ORPHAN_TTL is terminated, boot volume
+        and all. Pinned as it is today; changing it is the owner's decision.
+        """
+        vm = self.ocid(self.lease(OWNER_A))
+        self.client.delete(f"/sessions/{OWNER_A}")
+        self._clear()  # the restart: nothing was persisted
+        self.clock.now += self.provider.config["orphan_ttl"] + 1
+        result = orch.reconcile_oci_phones()
+        self.assertEqual(result["terminated"], [vm])
+        self.assertEqual(self.compute().terminates, [(vm, False)], "preserve_boot_volume=False: the data goes too")
+
+
 # ---------------------------------------------------------------------------
 # 2. Another owner gets a phone without that data, and no trace of the first
 # ---------------------------------------------------------------------------
@@ -393,6 +426,20 @@ class AnotherOwnerPerInstanceData(Base):
         self.assertEqual(back.status_code, 409, "the reset does not give the phone back to its earlier owner")
         self.assertIn("not clean", back.get_json()["error"])
 
+    def test_raw_instance_lease_cannot_hand_the_phone_to_another_owner_either(self):
+        a = self.session(self.phone(OWNER_A))
+        self.release(OWNER_A)
+        url = f"/instances/{a['instance_id']}/lease"
+        raw = self.client.post(url, json={"owner": OWNER_B, "ttl_seconds": 60}, headers=self.auth)
+        self.assertEqual(raw.status_code, 409, raw.get_data(as_text=True))
+        self.assertIn("not clean", raw.get_json()["error"])
+        for needle in (OWNER_A, bp.owner_token(OWNER_A)):
+            self.assertNotIn(needle, raw.get_data(as_text=True))
+        self.assertFalse(orch._is_lease_valid(a["instance_id"]), "the refusal takes no lease")
+        self.assertEqual(orch._instance_tenancy[a["instance_id"]]["last_owner"], OWNER_A)
+        own = self.client.post(url, json={"owner": OWNER_A, "ttl_seconds": 60}, headers=self.auth)
+        self.assertEqual(own.status_code, 200, "the phone's own tenant may still lease it this way")
+
     def test_deleting_the_instance_is_the_built_way_to_clear_not_clean(self):
         orch.ORCH_MAX_REDROID_INSTANCES = 1
         orch.ORCH_MAX_INSTANCES = 1
@@ -463,6 +510,49 @@ class ImageAccountGuard(Base):
         self.assertEqual(back.get("saved_state"), "resumed")
         self.assertEqual(len(phone.asked()), 1, "only the first hand-over of a phone asks")
 
+    def test_raw_instance_lease_is_guarded_too(self):
+        inst = self.golden_phone()
+        phone = PhoneAnswers(google_account=True)
+        orch._control_get = phone
+        url = f"/instances/{inst['id']}/lease"
+        raw = self.client.post(url, json={"owner": OWNER_A, "ttl_seconds": 60}, headers=self.auth)
+        self.assertEqual(raw.status_code, 409, raw.get_data(as_text=True))
+        self.assertIn("image", raw.get_json()["error"])
+        self.assertFalse(orch._is_lease_valid(inst["id"]))
+        phone.google_account = False
+        ok = self.client.post(url, json={"owner": OWNER_A, "ttl_seconds": 60}, headers=self.auth)
+        self.assertEqual(ok.status_code, 200, ok.get_data(as_text=True))
+        self.assertEqual(self.client.post(url, json={"owner": OWNER_A, "ttl_seconds": 60},
+                                          headers=self.auth).status_code, 200)
+        self.assertEqual(len(phone.asked()), 2, "the renewal by the same owner does not ask again")
+
+    def test_phone_on_a_hibernated_host_is_woken_first_and_asked_when_it_is_up(self):
+        from orchestrator import hibernate as hib
+        from tests import test_hibernate as thib
+        clock = thib.Clock()
+        deferred = thib.Deferred()
+        compute = thib.FakeCompute({thib.PHONE: ("phone-from-golden", "STOPPED")}, clock)
+        orch.set_hibernator(hib.Hibernator(
+            config=thib.config(), compute=compute, records=orch._hibernate_records, busy=orch._hibernate_busy,
+            clock=clock, sleep=clock.sleep, http_get=thib.healthy_http(), spawn=deferred))
+        self.addCleanup(orch.set_hibernator, None)
+        inst = orch._create_instance_record("http://10.0.9.9:8080", "phone-from-golden", runtime="redroid",
+                                            purpose="automation", extra={"instance_ocid": thib.PHONE})
+        phone = PhoneAnswers(google_account=True)
+        orch._control_get = phone
+        r = self.phone(OWNER_A)
+        self.assertEqual((r.status_code, r.get_json().get("code")), (503, "waking"), r.get_data(as_text=True))
+        self.assertEqual(phone.calls, [], "a stopped phone cannot answer; it is not asked")
+        self.assertFalse(orch._is_lease_valid(inst["id"]), "no lease before the phone could be asked")
+        self.assertEqual(deferred.run(), 1, "the wake was started")
+        self.assertEqual(compute.acted(thib.PHONE), ["START"])
+        r = self.phone(OWNER_A)
+        self.assertEqual(r.status_code, 409, r.get_data(as_text=True))
+        self.assertIn("image", r.get_json()["error"])
+        phone.google_account = False
+        self.session(self.phone(OWNER_A))
+        self.assertEqual(len(phone.asked()), 2)
+
     def test_phone_that_cannot_say_is_refused(self):
         self.golden_phone()
         orch._control_get = PhoneAnswers(error=RuntimeError("404 Client Error: Not Found"))
@@ -478,6 +568,15 @@ class ImageAccountGuard(Base):
         phone = PhoneAnswers(google_account=True)
         orch._control_get = phone
         self.session(self.phone(OWNER_A))
+        self.assertEqual(phone.calls, [])
+
+    def test_camera_phones_are_not_asked(self):
+        orch._create_instance_record("http://10.0.9.8:8080", "camera-from-golden", runtime="cuttlefish",
+                                     purpose="camera", extra={"golden_image": "ocid1.image.oc1..fakecam"})
+        phone = PhoneAnswers(error=AssertionError("a camera phone has no Google apps to ask about"))
+        orch._control_get = phone
+        r = self.client.post("/sessions", json={"owner_user_id": OWNER_A, "purpose": "camera"}, headers=self.auth)
+        self.assertEqual(r.status_code, 201, r.get_data(as_text=True))
         self.assertEqual(phone.calls, [])
 
     def test_mock_records_have_no_phone_to_ask(self):

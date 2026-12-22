@@ -65,6 +65,13 @@ scripts do them step by step and are documented in its
    clean image (the first boot from a running-instance image usually works,
    but a half-written `/data` cannot be ruled out). The phone's `API_TOKEN`
    is baked in, so `ORCH_CONTROL_API_TOKEN` must equal it.
+   **Make the image from a phone with no Google account signed in.** The image
+   copies `/data`, so an account on that phone would be on every phone started
+   from the image, whoever leases it. The orchestrator asks each new phone
+   (`GET /apps/play/status`) before its first owner gets it and refuses one
+   that reports an account, or cannot answer, with `409 phone not clean`
+   ([isolation.md](isolation.md#a-new-phone-must-not-bring-anybodys-google-account));
+   `ORCH_IMAGE_ACCOUNT_GUARD=off` is for a host that serves one owner.
 3. `pip install -r orchestrator/requirements-oci.txt` in the orchestrator's
    venv (the SDK is not in `requirements.txt`; nothing else needs it).
 4. In `/etc/cloud-phone/orchestrator.env`: `ORCH_PHONE_PROVIDER=oci`,
@@ -85,6 +92,15 @@ volume. At start-up the provider lists the compartment's `oslo-role=phone`
 instances: those in the state DB are adopted, orphans older than
 `ORCH_OCI_ORPHAN_TTL` (2 h) are terminated, younger ones are kept and counted
 against the cap.
+
+Saved state: an OCI phone keeps its owner's data on its own boot volume. The
+owner's next lease gets the same instance (`"saved_state": "resumed"`); another
+owner gets a newly launched one while the caps allow, and `409 phone not clean`
+after that. Release, expiry and the kill switch terminate nothing. What removes
+the data: `DELETE /instances/<id>`, and the start-up clean-up above when the
+state DB does not know the phone, which is why `ORCH_STATE_DB` should be set.
+There is no per-owner volume or size limit for OCI phones (block volumes are
+not built), and each owner with saved state holds one instance of the cap.
 
 Costs: an A1.Flex 2 OCPU / 12 GB phone is about USD 29 a month while it runs
 (list price, us-phoenix-1, 2026-10; the boot volume adds about USD 2 for 50 GB)

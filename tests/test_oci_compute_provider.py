@@ -483,9 +483,14 @@ class OrchestratorWiringTests(unittest.TestCase):
         orch.ORCH_PHONE_PROVIDER = "oci"
         self.provider, self.world, self.clock = make_provider(config=base_config(max_instances=1))
         orch.set_oci_provider(self.provider)
+        # A new phone is asked whether its image carries a Google account before
+        # its first owner gets it (tests/test_saved_state.py). These phones say no.
+        self._control_get = orch._control_get
+        orch._control_get = lambda api_url, path, instance=None: {"google_account": False, "gapps": {"ready": True}}
         self.client = orch.app.test_client()
 
     def tearDown(self):
+        orch._control_get = self._control_get
         orch.ORCH_PHONE_PROVIDER = ""
         orch.set_oci_provider(None)
         orch._instances.clear()
