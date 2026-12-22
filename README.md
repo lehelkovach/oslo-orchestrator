@@ -31,7 +31,9 @@ own repository, which builds the image and the small agent that runs on it:
 - **Pools and leases.** Separate pools per purpose with their own limits; one
   phone per owner; TTLs; `POST /sessions` to get one, `DELETE` to give it back.
 - **Isolation.** A phone that served one owner is not leased to another until a
-  reset is recorded. Per-owner, size-limited, encrypted volumes for phone
+  reset is recorded; its owner gets it back with their data, and the lease
+  says so (`saved_state`). A new phone whose image carries a Google account is
+  refused. Per-owner, size-limited, encrypted volumes for phone
   `/data` and browser profiles. Another owner's lease looks like a missing one.
 - **Relay.** Calls reach a phone or browser only through the orchestrator, with
   the caller's token or a short-lived ticket, rate-limited, redacted in logs.

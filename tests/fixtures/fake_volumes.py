@@ -32,6 +32,7 @@ class FakeVolumeHost:
         self.mounts = {}           # mount path -> mapper name
         self.used = {}             # mount path -> used bytes (what statvfs reports)
         self.sizes = {}            # image path -> bytes (from the file at luksFormat time)
+        self.files = {}            # image path -> {name: bytes}: what the filesystem inside holds
         self.host_total = host_total
         self.host_free = host_free
         self.fail_on = None        # argv[0:2] tuple that should fail once, for error paths
@@ -112,6 +113,7 @@ class FakeVolumeHost:
             return self._done(argv, 0)
         if verb == "luksErase":
             self.headers.pop(self._image_of(argv[-1]), None)
+            self.files.pop(self._image_of(argv[-1]), None)  # no key, no way back to the content
             return self._done(argv, 0)
         return self._done(argv, 1, err=f"unsupported cryptsetup {verb}")
 
@@ -121,6 +123,7 @@ class FakeVolumeHost:
         if name not in self.mappers:
             return self._done(argv, 1, err="no such device")
         self.formatted.add(self.mappers[name])
+        self.files[self.mappers[name]] = {}  # a new filesystem is empty
         return self._done(argv, 0)
 
     def _mount(self, argv, _input):
@@ -155,6 +158,25 @@ class FakeVolumeHost:
                                    f_bfree=(total - used) // 4096, f_bavail=(total - used) // 4096)
         return SimpleNamespace(f_frsize=4096, f_bsize=4096, f_blocks=self.host_total // 4096,
                                f_bfree=self.host_free // 4096, f_bavail=self.host_free // 4096)
+
+    # -- the content of a mounted volume ---------------------------------------
+    # What a phone (or a browser) would read and write under the mount point.
+    # A path that is not mounted reaches nothing, as on a real host: the data
+    # is inside the closed image.
+    def _fs(self, mnt):
+        img = self.mounted_image(mnt)
+        if img is None:
+            raise FileNotFoundError(f"{mnt}: nothing is mounted here")
+        return self.files.setdefault(img, {})
+
+    def write_file(self, mnt, name, data):
+        self._fs(mnt)[name] = data
+
+    def read_file(self, mnt, name):
+        return self._fs(mnt).get(name)
+
+    def list_files(self, mnt):
+        return sorted(self._fs(mnt))
 
     # -- assertions helpers ---------------------------------------------------
     def commands(self):

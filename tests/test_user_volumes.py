@@ -615,7 +615,12 @@ class FlagsOffTests(ServerBase):
         self.assertNotIn("data_source", inst)
         self.release(OWNER_A)
         r = self.phone(OWNER_B)
-        self.assertEqual(r.status_code, 409, "the per-instance guard still refuses A's /data to B")
+        self.assertEqual(r.status_code, 201, "with room in the pool B gets a phone of their own")
+        self.assertNotEqual(r.get_json()["session"]["instance_id"], inst["id"], "never the phone with A's /data")
+        self.release(OWNER_B)
+        orch.ORCH_MAX_INSTANCES = orch.ORCH_MAX_REDROID_INSTANCES = 2
+        r = self.phone("fabrikam-example")
+        self.assertEqual(r.status_code, 409, "without room the per-instance guard still refuses A's and B's /data")
         self.assertIn("not clean", r.get_json()["error"])
         health = self.client.get("/health").get_json()
         self.assertEqual(health["volumes"]["enabled"], False)
