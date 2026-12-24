@@ -37,6 +37,8 @@ OFFLINE_SUITES=(
     "saved-state:tests.test_saved_state"
     "oci-provider:tests.test_oci_compute_provider"
     "hibernate:tests.test_hibernate"
+    "camera-hosts:tests.test_camera_hosts"
+    "spend:tests.test_spend"
     "orchestrator-ready:tests.test_orchestrator_ready"
     "provider-interface:tests.test_provider_interface"
 )
