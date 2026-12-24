@@ -8,9 +8,12 @@ that does the stopping and starting.
 
 Rules, most important first:
 
-1. **Only named hosts.** Only hosts named in `ORCH_HIBERNATE_ALLOWLIST` are
-   touched. Each entry is an OCID or an OCI display name. An empty list is
-   the default, and with it nothing here makes a single OCI call.
+1. **Only named hosts, and the camera hosts the orchestrator created itself.**
+   Only hosts named in `ORCH_HIBERNATE_ALLOWLIST` are touched. Each entry is
+   an OCID or an OCI display name. An empty list is the default, and with it
+   nothing here makes a single OCI call. With `ORCH_CAMERA_PROVIDER=oci`
+   (`manage_owned`) the records marked `hibernate: true`, which only
+   orchestrator/camera_hosts.py writes, are managed without being named.
    `HIBERNATE=0` (or `ORCH_HIBERNATE=0`) turns the feature off entirely.
 2. **A hard denylist the config cannot override.** The names in
    `PROTECTED_NAME_PATTERNS` are never stopped or started, even when they are
@@ -205,7 +208,8 @@ class _WakeFailure(Exception):
 
 class Hibernator:
     def __init__(self, config=None, compute=None, compute_factory=None, records=None,
-                 busy=None, clock=time.time, sleep=time.sleep, http_get=None, spawn=None):
+                 busy=None, clock=time.time, sleep=time.sleep, http_get=None, spawn=None,
+                 on_event=None, start_guard=None):
         self.config = dict(config_from_env() if config is None else config)
         self.config.setdefault("_hostname", _hostname())
         self._compute = compute
@@ -216,6 +220,10 @@ class Hibernator:
         self._sleep = sleep
         self._http_get = http_get or _default_http_get
         self._spawn = spawn or _default_spawn
+        # on_event(kind, host, code): "started", "awake", "stopped", "stop_failed", "wake_failed".
+        self._on_event = on_event
+        # start_guard(host): None, or the answer to give instead of starting it.
+        self._start_guard = start_guard
         self._lock = threading.RLock()
         self._hosts = {}       # ocid -> host state
         self._waking = set()   # ocids with a wake running
@@ -226,7 +234,8 @@ class Hibernator:
     # ------------------------------------------------------------- config
     @property
     def active(self):
-        return (bool(self.config.get("enabled")) and bool(self.config.get("allowlist"))
+        return (bool(self.config.get("enabled"))
+                and bool(self.config.get("allowlist") or self.config.get("manage_owned"))
                 and self.config.get("oci_auth", OCI_AUTH) == OCI_AUTH)
 
     def compute(self):
@@ -237,6 +246,21 @@ class Hibernator:
     def _allowed(self, name, ocid):
         allow = self.config.get("allowlist") or []
         return bool((ocid and ocid in allow) or (name and name in allow))
+
+    def _managed(self, record):
+        """Named in the allowlist, or a host this orchestrator created and marked as its own."""
+        if self.config.get("manage_owned") and record.get("hibernate") is True:
+            return True
+        return self._allowed(record.get("name"), record.get("instance_ocid"))
+
+    def _emit(self, kind, host, code=None):
+        if self._on_event is None or host is None:
+            return
+        try:
+            self._on_event(kind, host, code)
+        except Exception as exc:  # noqa: BLE001 - reporting must never stop a stop or a wake
+            logger.error("hibernate: reporting %s of %s failed: %s", kind, host.get("name") or host["ocid"],
+                         type(exc).__name__)
 
     def _protected(self, name, ocid):
         return is_protected(name, ocid, self.config)
@@ -283,13 +307,15 @@ class Hibernator:
         seen = set()
         for rec in records:
             ocid = rec["instance_ocid"]
-            if not self._allowed(rec.get("name"), ocid):
+            if not self._managed(rec):
                 continue
             if self._protected(rec.get("name"), ocid):
                 continue
             host = self._host(ocid, rec.get("name"), now)
             with self._lock:
                 host["record_ids"].add(rec["id"])
+                host["wake_timeout"] = rec.get("wake_timeout")
+                host["unproven"] = bool(rec.get("unproven"))
                 host["api_url"] = host["api_url"] or rec.get("api_url")
                 host["last_active"] = max(host["last_active"], float(rec.get("last_used") or 0))
             seen.add(ocid)
@@ -338,13 +364,15 @@ class Hibernator:
     def host_for_record(self, record):
         if not self.active or not record or not record.get("instance_ocid"):
             return None
-        if not self._allowed(record.get("name"), record["instance_ocid"]):
+        if not self._managed(record):
             return None
         if self._protected(record.get("name"), record["instance_ocid"]):
             return None
         host = self._host(record["instance_ocid"], record.get("name"))
         with self._lock:
             host["record_ids"].add(record["id"])
+            host["wake_timeout"] = record.get("wake_timeout")
+            host["unproven"] = bool(record.get("unproven"))
             host["api_url"] = host["api_url"] or record.get("api_url")
         return host
 
@@ -370,6 +398,32 @@ class Hibernator:
         with self._lock:
             host = self._hosts.get(record["instance_ocid"])
             return bool(host and host["state"] in {"stopped", "stopping", "waking", "wake_failed"})
+
+    def report(self, ocid):
+        """What this process last saw of one host ({"state", "idle_seconds", ...}), or None. No OCI call."""
+        with self._lock:
+            host = self._hosts.get(ocid)
+            return self._public(host) if host is not None else None
+
+    def forget(self, ocid):
+        """The instance is gone: stop looking after it."""
+        with self._lock:
+            self._hosts.pop(ocid, None)
+
+    def recheck(self, ocid):
+        """Do not trust the remembered state: the next use reads it from OCI again."""
+        with self._lock:
+            host = self._hosts.get(ocid)
+            if host is not None and host["state"] == "running" and ocid not in self._stopping:
+                self._set(ocid, state="unknown")
+
+    def saw(self, ocid, lifecycle):
+        """Somebody else read this host's OCI state. Notes a host that was stopped outside the orchestrator."""
+        with self._lock:
+            host = self._hosts.get(ocid)
+            if (host is not None and lifecycle == STOPPED and host["state"] in {"running", "unknown"}
+                    and ocid not in self._waking and ocid not in self._stopping):
+                self._set(ocid, state="stopped")
 
     # ---------------------------------------------------------------- stop
     def tick(self):
@@ -404,6 +458,7 @@ class Hibernator:
         except Exception as exc:  # noqa: BLE001 - logged; the loop must keep going
             logger.error("hibernate: stopping %s failed: %s", host.get("name") or host["ocid"], _describe(exc))
             self._set(host["ocid"], state="unknown", error=_describe(exc))
+            self._emit("stop_failed", host, getattr(exc, "code", None) or type(exc).__name__)
             return "error"
         finally:
             with self._lock:
@@ -426,6 +481,7 @@ class Hibernator:
         state = getattr(inst, "lifecycle_state", None)
         if state == STOPPED:
             self._set(ocid, state="stopped")
+            self._emit("stopped", host)
             return "already_stopped"
         if state != RUNNING:
             return f"skipped_{(state or 'unknown').lower()}"
@@ -445,12 +501,15 @@ class Hibernator:
         if self._wait_state(ocid, {STOPPED}, self.config["stop_timeout"]):
             return self._stopped(ocid, name, "stop")
         self._set(ocid, error="STOP did not finish in time")
+        self._emit("stop_failed", host, "timeout")
         return "stop_pending"
 
     def _stopped(self, ocid, name, how):
         with self._lock:
             if ocid not in self._waking:
                 self._set(ocid, state="stopped")
+            host = self._hosts.get(ocid)
+        self._emit("stopped", host)
         logger.info("hibernate: %s stopped (%s)", name, how)
         return how
 
@@ -520,13 +579,19 @@ class Hibernator:
         if self._protected(name, ocid):
             return None  # never touched; the caller proceeds as if hibernation did not exist
         state = getattr(inst, "lifecycle_state", None)
-        if state == RUNNING and host["state"] in {"unknown", "running"}:
+        # `unproven`: a host whose phone has never been seen healthy. RUNNING says
+        # nothing about it, so it goes through the wake, which waits for /health.
+        if state == RUNNING and host["state"] in {"unknown", "running"} and not host.get("unproven"):
             self._set(ocid, state="running")
             return None
         if state in GONE:
             self._set(ocid, state="gone")
             return {"status": "wake_failed", "code": "oci_gone", "http_status": 410, "name": name,
                     "message": f"the phone host {name} is {state}; it cannot be woken", "instance_ocid": ocid}
+        refused = self._start_guard(host) if self._start_guard is not None else None
+        if refused is not None:
+            logger.warning("hibernate: not starting %s: %s", name, refused.get("code"))
+            return refused
         with self._lock:
             if ocid in self._waking:
                 return self._waking_body(host)
@@ -543,7 +608,7 @@ class Hibernator:
         return self._ensure(host, record_id)
 
     def eta_seconds(self, host):
-        est = self._last_wake_seconds or self.config["wake_eta"]
+        est = host.get("last_wake_seconds") or self._last_wake_seconds or self.config["wake_eta"]
         started = host.get("wake_started") or self._clock()
         return int(max(10, started + est - self._clock()))
 
@@ -562,17 +627,24 @@ class Hibernator:
         started = self._clock()
         try:
             self.wake(host)
-            self._last_wake_seconds = self._clock() - started
+            took = self._clock() - started
+            if host.get("wake_timeout"):
+                host["last_wake_seconds"] = took  # a camera host: its boot says nothing about the other hosts'
+            else:
+                self._last_wake_seconds = took
             self._set(ocid, state="running", error=None, code=None, reported=True)
             host["last_active"] = self._clock()
-            logger.info("hibernate: %s awake after %.0fs", host.get("name") or ocid, self._last_wake_seconds)
+            self._emit("awake", host)
+            logger.info("hibernate: %s awake after %.0fs", host.get("name") or ocid, took)
         except _WakeFailure as exc:
             logger.error("hibernate: waking %s failed (%s): %s", host.get("name") or ocid, exc.code, exc)
             self._set(ocid, state="wake_failed", error=str(exc), code=exc.code, http_status=exc.status, reported=False)
+            self._emit("wake_failed", host, exc.code)
         except Exception as exc:  # noqa: BLE001
             logger.error("hibernate: waking %s failed: %s", host.get("name") or ocid, _describe(exc))
             self._set(ocid, state="wake_failed", error=f"waking the phone host failed: {_describe(exc)}",
                       code="oci_error", http_status=502, reported=False)
+            self._emit("wake_failed", host, "oci_error")
         finally:
             with self._lock:
                 self._waking.discard(ocid)
@@ -599,10 +671,11 @@ class Hibernator:
             self._start(ocid, name)
         elif state in GONE:
             raise _WakeFailure("oci_gone", f"the phone host {name} is {state}; it cannot be woken", 410)
-        deadline = self._clock() + self.config["wake_timeout"]
+        wake_timeout = host.get("wake_timeout") or self.config["wake_timeout"]
+        deadline = self._clock() + wake_timeout
         if self._wait_state(ocid, {RUNNING}, max(0.0, deadline - self._clock())) is None:
             raise _WakeFailure("oci_timeout", f"the phone host {name} did not reach RUNNING within "
-                                              f"{int(self.config['wake_timeout'])}s", 504)
+                                              f"{int(wake_timeout)}s", 504)
         url = host.get("api_url")
         if url:
             self._wait_healthy(url, name, deadline)
@@ -618,6 +691,9 @@ class Hibernator:
         for attempt in range(retries + 1):
             try:
                 self.compute().instance_action(ocid, "START")
+                with self._lock:
+                    host = self._hosts.get(ocid)
+                self._emit("started", host)
                 return
             except Exception as exc:  # noqa: BLE001 - classified below
                 if not _is_capacity(exc):
@@ -663,7 +739,7 @@ class Hibernator:
     def snapshot(self):
         if not self.config.get("enabled"):
             return {"enabled": False}
-        if not self.config.get("allowlist"):
+        if not self.config.get("allowlist") and not self.config.get("manage_owned"):
             return {"enabled": True, "active": False, "reason": "ORCH_HIBERNATE_ALLOWLIST is empty"}
         auth = self.config.get("oci_auth", OCI_AUTH)
         if auth != OCI_AUTH:

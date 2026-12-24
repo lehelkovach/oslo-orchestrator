@@ -50,6 +50,7 @@ _TS_FORMAT = "%Y-%m-%d %H:%M:%S"
 _SECRET_KEYS = {
     "password", "passwd", "token", "api_token", "auth_token",
     "authorization", "secret", "api_key",
+    "stream_key",  # who holds it can publish into somebody's phone camera
 }
 
 # Keys whose value is what a person typed or copied on a phone (a password as

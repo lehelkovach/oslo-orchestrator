@@ -3,7 +3,9 @@
 Orchestrator for cloud phone instances.
 
 Default pool: Redroid + GApps OCI VMs for mobile automation.
-Camera/stream purpose: spawn Cuttlefish + nginx-rtmp ingest VMs.
+Camera/stream purpose: spawn Cuttlefish + nginx-rtmp ingest VMs, or, with
+ORCH_CAMERA_PROVIDER=oci, camera hosts made, stopped and started on demand
+(orchestrator/camera_hosts.py).
 
 Features:
 - Provision on-demand (mock, local redroid-up, or OCI golden)
@@ -12,6 +14,7 @@ Features:
 - Queue operations, procedures, and relay to Control API
 """
 
+import contextlib
 import functools
 import json
 import os
@@ -54,6 +57,8 @@ try:
     from orchestrator import user_volumes as uv
     from orchestrator.providers import oci_compute as ocp
     from orchestrator import hibernate as hib
+    from orchestrator import camera_hosts as cam
+    from orchestrator import spend as spd
 except ImportError:  # running server.py directly
     import procedures as proc
     import browser_pool as bp  # type: ignore
@@ -64,6 +69,8 @@ except ImportError:  # running server.py directly
     import user_volumes as uv  # type: ignore
     from providers import oci_compute as ocp  # type: ignore
     import hibernate as hib  # type: ignore
+    import camera_hosts as cam  # type: ignore
+    import spend as spd  # type: ignore
 
 try:  # WebSocket relay (CDP, phone screen). Optional so the phone API runs without it.
     import simple_websocket
@@ -184,6 +191,10 @@ ORCH_OCI_AUTH = os.environ.get("ORCH_OCI_AUTH", "security_token")
 # deploy-from-golden VMs by ORCH_DEPLOY_MODE). `oci`: one OCI Compute instance
 # per phone through orchestrator/providers/oci_compute.py (ORCH_OCI_*).
 ORCH_PHONE_PROVIDER = os.environ.get("ORCH_PHONE_PROVIDER", "").strip().lower()
+# Where camera phones come from. Unset: as before (mock, or deploy-from-golden
+# VMs by ORCH_DEPLOY_MODE). `oci`: x86 hosts created, stopped when idle and
+# started again by orchestrator/camera_hosts.py (ORCH_CAMERA_*).
+ORCH_CAMERA_PROVIDER = os.environ.get("ORCH_CAMERA_PROVIDER", "").strip().lower()
 
 # Isolation: persisted state, the chrome pool, and the ticketed relay.
 # docs/isolation.md explains each one; docs/configuration.md lists them.
@@ -712,9 +723,13 @@ def hibernator():
     global _hibernator
     with _hibernator_lock:
         if _hibernator is None:
-            _hibernator = hib.Hibernator(records=_hibernate_records, busy=_hibernate_busy,
+            config = hib.config_from_env()
+            # The camera hosts this orchestrator makes are looked after without being named.
+            config["manage_owned"] = _camera_managed()
+            _hibernator = hib.Hibernator(config=config, records=_hibernate_records, busy=_hibernate_busy,
                                          compute_factory=_hibernate_compute,
-                                         http_get=_hibernate_http_get)
+                                         http_get=_hibernate_http_get,
+                                         on_event=_camera_host_event, start_guard=_camera_start_guard)
         return _hibernator
 
 
@@ -724,6 +739,127 @@ def set_hibernator(h):
         _hibernator = h
 
 
+# ---- camera hosts on demand (orchestrator/camera_hosts.py) -----------------
+
+_camera_hosts = None
+_camera_provider = None
+_camera_hosts_lock = threading.RLock()
+
+
+def _camera_managed():
+    return (ORCH_CAMERA_PROVIDER or "").strip().lower() == "oci"
+
+
+def camera_provider():
+    """The OciComputeProvider for camera hosts, built from ORCH_CAMERA_OCI_* on first use."""
+    global _camera_provider
+    with _camera_hosts_lock:
+        if _camera_provider is None:
+            # The health probe carries the Control API token: a phone with a token set
+            # answers `unauthorized` without it, which would read as "never got healthy".
+            _camera_provider = ocp.OciComputeProvider(config=ocp.camera_config_from_env(),
+                                                      http_get=_hibernate_http_get)
+        return _camera_provider
+
+
+def camera_hosts():
+    global _camera_hosts
+    with _camera_hosts_lock:
+        if _camera_hosts is None:
+            _camera_hosts = _build_camera_hosts()
+        return _camera_hosts
+
+
+def _build_camera_hosts(**over):
+    """The camera hosts wired to this orchestrator's records (tests pass `clock` and `spawn`)."""
+    clock = over.get("clock", time.time)
+    alerts = spd.AlertBook(persist=_persist, clock=clock)
+    hosts = cam.CameraHosts(
+        provider=camera_provider, hibernator=hibernator, alerts=alerts,
+        meter=spd.SpendMeter(alerts=alerts, persist=_persist, clock=clock),
+        records=_instance_list, add_record=_add_camera_record, save_record=_save_instance,
+        drop_record=_drop_camera_record, leased=_is_lease_valid, leasable=can_lease_to,
+        holds_state=holds_state_of, full=lambda: len(_instances) >= ORCH_MAX_INSTANCES,
+        control_post=lambda inst, path, payload: _control_post(inst["api_url"], path, payload, instance=inst),
+        persist=_persist, key_secret=lambda: ORCH_API_TOKEN, **over)
+    _load_camera_state(hosts)
+    return hosts
+
+
+def _load_camera_state(hosts):
+    hosts.load(_store.load("camera"))
+    hosts.meter.load(_store.load("spend"))
+    hosts.alerts.load(_store.load("alerts"))
+
+
+def set_camera_hosts(hosts, provider=None):
+    """Tests swap both; None returns to the defaults."""
+    global _camera_hosts, _camera_provider
+    with _camera_hosts_lock:
+        _camera_hosts, _camera_provider = hosts, provider
+
+
+def _instance_list():
+    with _instances_lock:
+        return list(_instances.values())
+
+
+def _add_camera_record(launched, **marks):
+    keep = ("instance_ocid", "private_ip", "public_ip", "shape", "owner_tag")
+    return _create_instance_record(
+        launched.get("api_url") or "", launched["name"], runtime=RUNTIME_CUTTLEFISH, purpose=PURPOSE_CAMERA,
+        extra={"provider": cam.PROVIDER, "hibernate": True, "image": launched.get("image_id"),
+               "wake_timeout": camera_provider().config["health_timeout"],
+               **{k: launched[k] for k in keep if launched.get(k)},
+               **marks})
+
+
+def _drop_camera_record(inst):
+    """The host no longer exists in the cloud: end the session on it and forget the record."""
+    _vacate_instance(inst["id"])
+    with _instances_lock:
+        _instances.pop(inst["id"], None)
+    _persist("instances", inst["id"], None)
+    _clear_lease(inst["id"])
+
+
+def _camera_host_event(kind, host, code=None):
+    if _camera_managed():
+        camera_hosts().on_host_event(kind, host, code)
+
+
+def _camera_start_guard(host):
+    return camera_hosts().start_guard(host) if _camera_managed() else None
+
+
+def _camera_tick():
+    """One pass over the camera hosts: end lapsed leases, then meter, keys and alerts."""
+    with _user_sessions_lock:
+        held = [(key, dict(sess)) for key, sess in _user_sessions.items()]
+    for key, sess in held:
+        with _instances_lock:
+            inst = _instances.get(sess.get("instance_id"))
+        if cam.CameraHosts.is_mine(inst) and not _phone_lease_live(sess):
+            _release_user_session(key, lease_id=sess.get("lease_id"))
+    camera_hosts().tick()
+
+
+def _camera_loop():
+    while True:
+        try:
+            _camera_tick()
+        except Exception:  # noqa: BLE001 - the loop must outlive one bad pass
+            logger.exception("camera tick failed")
+        time.sleep(60)
+
+
+def _camera_answer(res, instance_id=None):
+    """A camera phone that cannot be used now, in words a person may read: no host, cloud, cost or cap."""
+    if res["status"] not in ("waking", "unavailable"):
+        res = cam.start_failed()  # a failed wake: the reason is in the log and the alerts
+    return _wake_response({k: v for k, v in res.items() if k != "name"}, instance_id)
+
+
 def _wake_response(res, instance_id=None):
     """A `waking` / failed-wake answer from the hibernator as a Flask response."""
     body = {
@@ -731,8 +867,9 @@ def _wake_response(res, instance_id=None):
         "status": res["status"],
         "code": res.get("code") or res["status"],
         "error": res.get("message"),
-        "host": res.get("name"),
     }
+    if "name" in res:
+        body["host"] = res["name"]
     if instance_id:
         body["instance_id"] = instance_id
     for key in ("eta_seconds", "retry_after"):
@@ -762,7 +899,13 @@ def _wake_gate(instance_id):
     except Exception as exc:  # noqa: BLE001 - an OCI read failing must not turn into a 500
         logger.error("hibernate: wake check for %s failed: %s", instance_id, exc)
         return None
-    return _wake_response(res, instance_id) if res else None
+    if not res:
+        return None
+    return (_camera_answer if cam.CameraHosts.is_mine(inst) else _wake_response)(res, instance_id)
+
+
+def camera_config_refusal():
+    return cam.config_refusal(ORCH_CAMERA_PROVIDER, ORCH_STATE_DB)
 
 
 def provider_config_refusal():
@@ -796,6 +939,8 @@ def _runtime_limit(runtime):
             return min(ORCH_MAX_REDROID_INSTANCES, _oci_provider.config["max_instances"])
         return ORCH_MAX_REDROID_INSTANCES
     if runtime == RUNTIME_CUTTLEFISH:
+        if _camera_managed():
+            return camera_provider().config["max_instances"]
         return ORCH_MAX_CUTTLEFISH_INSTANCES
     return ORCH_MAX_INSTANCES
 
@@ -963,6 +1108,9 @@ def _provision_instance(purpose=None, runtime=None, data_dir=None, data_source=N
     purpose = resolve_purpose(purpose, runtime)
     runtime = runtime_for_purpose(purpose)
 
+    if runtime == RUNTIME_CUTTLEFISH and _camera_managed():
+        raise RuntimeError("camera phones are created and leased with POST /sessions only")
+
     _check_capacity(runtime)
 
     if runtime == RUNTIME_REDROID and _phone_provider() == "oci":
@@ -1024,6 +1172,10 @@ def _get_or_create_instance(purpose=None, runtime=None, provision=True, owner=No
     purpose = resolve_purpose(purpose, runtime)
     runtime = runtime_for_purpose(purpose)
 
+    if runtime == RUNTIME_CUTTLEFISH and _camera_managed():
+        # An idle camera phone holds one person's state; without an owner there is nobody to check it against.
+        raise RuntimeError("camera phones are created and leased with POST /sessions only")
+
     idle = _find_idle_instance(runtime, owner=owner, unowned=unowned)
     if idle and owner is not None and provision and not can_lease_to(idle["id"], owner) and _has_room(runtime):
         # Every idle phone carries another tenant's state and there is room
@@ -1083,12 +1235,13 @@ def _phone_for_run(payload):
     lease_id = payload.get("lease_id")
 
     if owner:
-        with _user_sessions_lock:
-            sess = dict(_user_sessions.get(owner) or {})
+        # At most two: the ordinary phone's and the camera phone's.
+        named = _phone_session_by_lease(owner, lease_id) if lease_id else _phone_session(owner, purpose, runtime)[1]
+        sess = dict(named or {})
         with _instances_lock:
             mine = [i for i in _instances.values() if _is_lease_valid(i["id"], owner=owner)]
         if lease_id:
-            # A lease id is the id of the owner's own phone session, or it is nothing.
+            # A lease id is the id of one of the owner's own phone sessions, or it is nothing.
             mine = [i for i in mine if sess.get("lease_id") == lease_id and sess.get("instance_id") == i["id"]]
         if instance_id:
             mine = [i for i in mine if i["id"] == instance_id]
@@ -1343,9 +1496,9 @@ def _vacate_instance(instance_id):
     closed, never deleted (DELETE /volumes/<owner>/<kind> does that).
     """
     with _user_sessions_lock:
-        holders = [o for o, sess in _user_sessions.items() if sess.get("instance_id") == instance_id]
-    for owner in holders:
-        _release_user_session(owner)
+        holders = [key for key, sess in _user_sessions.items() if sess.get("instance_id") == instance_id]
+    for key in holders:
+        _release_user_session(key)
     _detach_instance_id(instance_id)
     if holders:
         logger.info("Instance %s deleted under a session; the session was released", instance_id)
@@ -1368,6 +1521,14 @@ def delete_instance(instance_id):
         _persist("instances", instance_id, None)
         _clear_lease(instance_id)
         return jsonify({"success": True, "message": "OCI phone instance terminated"}), 200
+    if cam.CameraHosts.is_mine(inst):
+        try:
+            camera_provider().terminate(inst.get("instance_ocid"))
+        except ocp.ProviderError as exc:
+            return jsonify({"error": str(exc), "code": exc.code, **exc.extra}), exc.status
+        camera_hosts().removed(inst)
+        _drop_camera_record(inst)
+        return jsonify({"success": True, "message": "camera host terminated"}), 200
     if inst.get("mode") == "redroid" and inst.get("name"):
         _vacate_instance(instance_id)
         try:
@@ -1412,6 +1573,11 @@ def lease_instance(instance_id):
         # tenancy guard); per-user phones are leased through POST /sessions only.
         return jsonify({"error": "ORCH_PHONE_DATA=per_user: lease phones with POST /sessions",
                         "code": "use_sessions"}), 409
+    with _instances_lock:
+        camera_host = cam.CameraHosts.is_mine(_instances.get(instance_id))
+    if camera_host:
+        # A raw lease would skip the lease's own stream key.
+        return jsonify({"error": "camera phones are leased with POST /sessions", "code": "use_sessions"}), 409
     if _is_lease_valid(instance_id) and not _is_lease_valid(instance_id, owner=owner):
         return jsonify({"error": "instance already leased"}), 409
     # The same two refusals POST /sessions makes: a phone that carries another
@@ -1493,9 +1659,8 @@ def _phone_audit_ids(instance_id):
     owner = (lease or {}).get("owner")
     if not owner:
         return "-", "-"
-    with _user_sessions_lock:
-        sess = _user_sessions.get(owner) or {}
-    return bp.owner_token(owner), (sess.get("lease_id") if sess.get("instance_id") == instance_id else None) or "-"
+    sess = next((s for _, s in _phone_sessions_of(owner) if s.get("instance_id") == instance_id), {})
+    return bp.owner_token(owner), sess.get("lease_id") or "-"
 
 
 def _phone_route(view):
@@ -1906,6 +2071,8 @@ def ingest_for(inst):
     purpose = resolve_purpose(inst.get("purpose"), inst.get("runtime"))
     if purpose == PURPOSE_AUTOMATION:
         return None
+    if cam.CameraHosts.is_mine(inst):
+        return _camera_ingest(inst)
     api_url = (inst or {}).get("api_url") or ""
     try:
         host = urlparse(api_url).hostname
@@ -1916,10 +2083,35 @@ def ingest_for(inst):
         return None
     return {
         "rtmp_url": f"rtmp://{host}/live/cam",
+        "server": f"rtmp://{host}/live",
         "rtmp_app": "live",
         "stream_key": "cam",
         "host": host,
     }
+
+
+def _camera_ingest(inst, stream_key=None):
+    """The publish address of a camera host: its public one, and the lease's own key once it is set.
+
+    Without the key this is what the stored session and the session list hold;
+    only the lease holder's own answers carry the key (`_session_view`).
+    """
+    host = inst.get("public_ip")
+    if not host:
+        return None
+    out = {"server": f"rtmp://{host}/live", "rtmp_app": "live", "host": host}
+    if stream_key:
+        out.update({"rtmp_url": f"{out['server']}/{stream_key}", "stream_key": stream_key})
+    return out
+
+
+def _session_view(sess):
+    """A phone session as its own holder sees it: a camera lease with its stream key."""
+    with _instances_lock:
+        inst = _instances.get(sess.get("instance_id"))
+    if not cam.CameraHosts.is_mine(inst):
+        return sess
+    return {**sess, "ingest": _camera_ingest(inst, camera_hosts().current_key(inst, sess.get("lease_id")))}
 
 
 def _session_from_instance(owner_user_id, inst, ttl_seconds, purpose=None):
@@ -2177,9 +2369,58 @@ def _volumes_health():
     return out
 
 
+# A person's camera phone is a second lease beside their ordinary phone: with
+# ORCH_CAMERA_PROVIDER=oci its session is kept under `<owner>\x1fcamera`.
+# Every other phone session is kept under the owner id alone, as before.
+_CAMERA_KEY = "\x1fcamera"
+
+
+def _phone_session_key(owner, purpose=None, runtime=None):
+    if _camera_managed():
+        try:
+            if resolve_purpose(purpose, runtime) == PURPOSE_CAMERA:
+                return f"{owner}{_CAMERA_KEY}"
+        except ValueError:
+            pass
+    return owner
+
+
+def _phone_sessions_of(owner):
+    """[(key, session)]: the phone sessions this owner holds (at most two)."""
+    with _user_sessions_lock:
+        return [(k, _user_sessions[k]) for k in (owner, f"{owner}{_CAMERA_KEY}")
+                if k in _user_sessions and _user_sessions[k].get("owner_user_id", owner) == owner]
+
+
+def _phone_session(owner, purpose=None, runtime=None):
+    """(key, session) of the phone this owner holds for the purpose, or (key, None)."""
+    key = _phone_session_key(owner, purpose, runtime)
+    return key, dict(_phone_sessions_of(owner)).get(key)
+
+
+def _phone_session_by_lease(owner, lease_id):
+    return next((s for _, s in _phone_sessions_of(owner) if lease_id and s.get("lease_id") == lease_id), None)
+
+
+def _phone_lease_live(sess):
+    """Is this session still the one its phone is leased under?"""
+    owner = (sess or {}).get("owner_user_id")
+    current = _phone_session_by_lease(owner, sess.get("lease_id")) if sess else None
+    return current is not None and _is_lease_valid(sess.get("instance_id"), owner=owner)
+
+
 def _acquire_user_session(owner_user_id, ttl_seconds=3600, provision=True, purpose=None, runtime=None):
+    camera = _camera_managed() and runtime_for_purpose(resolve_purpose(purpose, runtime)) == RUNTIME_CUTTLEFISH
+    # Choosing a camera host and leasing it is one step: two requests must not take, or make, the same one.
+    with camera_hosts().lock if camera else contextlib.nullcontext():
+        return _acquire_phone_session(owner_user_id, ttl_seconds, provision, purpose, runtime, camera)
+
+
+def _acquire_phone_session(owner_user_id, ttl_seconds, provision, purpose, runtime, camera):
     if not owner_user_id:
         raise ValueError("owner_user_id required")
+    if _camera_managed() and "\x1f" in str(owner_user_id):
+        raise ValueError("owner_user_id must not contain control characters")  # it separates the session keys
     ttl_seconds = max(int(ttl_seconds), 10)
     purpose = resolve_purpose(purpose, runtime)
     runtime = runtime_for_purpose(purpose)
@@ -2190,9 +2431,10 @@ def _acquire_user_session(owner_user_id, ttl_seconds=3600, provision=True, purpo
                                  "ORCH_PHONE_DATA=per_user needs ORCH_DEPLOY_MODE=redroid", 501)
         _reap_phone_volumes()
 
+    key = _phone_session_key(owner_user_id, purpose)
     detach_after = None
     with _user_sessions_lock:
-        existing = _user_sessions.get(owner_user_id)
+        existing = _user_sessions.get(key)
         if existing:
             inst_id = existing.get("instance_id")
             same_runtime = existing.get("runtime") == runtime
@@ -2202,7 +2444,7 @@ def _acquire_user_session(owner_user_id, ttl_seconds=3600, provision=True, purpo
                 existing["purpose"] = purpose
                 existing["expires_at"] = time.time() + ttl_seconds
                 existing.setdefault("lease_id", "pl-" + uuid.uuid4().hex[:16])
-                _persist("user_sessions", owner_user_id, existing)
+                _persist("user_sessions", key, existing)
                 logger.info("Renewed session owner=%s instance=%s runtime=%s", owner_user_id, inst_id, runtime)
                 return existing, False
             if inst_id and not same_runtime:
@@ -2211,8 +2453,8 @@ def _acquire_user_session(owner_user_id, ttl_seconds=3600, provision=True, purpo
                     owner_user_id, existing.get("purpose"), purpose, inst_id,
                 )
                 _clear_lease(inst_id)
-                old = _user_sessions.pop(owner_user_id, None)
-                _persist("user_sessions", owner_user_id, None)
+                old = _user_sessions.pop(key, None)
+                _persist("user_sessions", key, None)
                 if old and old.get("lease_id"):
                     _tickets.revoke_lease(old["lease_id"])
                     _streams.kill(old["lease_id"], "killed")
@@ -2224,8 +2466,11 @@ def _acquire_user_session(owner_user_id, ttl_seconds=3600, provision=True, purpo
     if per_user:
         inst, resumed = _acquire_per_user_instance(owner_user_id, purpose, runtime, provision)
     else:
-        inst = _get_or_create_instance(purpose=purpose, runtime=runtime, provision=provision,
-                                       owner=owner_user_id)
+        if camera:
+            inst = camera_hosts().pick(owner_user_id, provision=provision)  # or NotReady: waking, or none free
+        else:
+            inst = _get_or_create_instance(purpose=purpose, runtime=runtime, provision=provision,
+                                           owner=owner_user_id)
         if _is_lease_valid(inst["id"]) and not _is_lease_valid(inst["id"], owner=owner_user_id):
             raise RuntimeError("phone in use")
         if (inst.get("data_source") or {}).get("type") == "user_volume":
@@ -2256,8 +2501,8 @@ def _acquire_user_session(owner_user_id, ttl_seconds=3600, provision=True, purpo
     sess["lease_id"] = "pl-" + uuid.uuid4().hex[:16]
     sess["expires_at"] = time.time() + ttl_seconds
     with _user_sessions_lock:
-        _user_sessions[owner_user_id] = sess
-    _persist("user_sessions", owner_user_id, sess)
+        _user_sessions[key] = sess
+    _persist("user_sessions", key, sess)
     logger.info(
         "Acquired session owner=%s instance=%s runtime=%s purpose=%s saved_state=%s",
         owner_user_id, inst["id"], sess["runtime"], purpose, sess["saved_state"],
@@ -2319,13 +2564,23 @@ def _acquire_per_user_instance(owner_user_id, purpose, runtime, provision):
         raise
 
 
-def _release_user_session(owner_user_id):
-    with _user_sessions_lock:
-        sess = _user_sessions.pop(owner_user_id, None)
-    if not sess:
-        return None
-    _persist("user_sessions", owner_user_id, None)
-    _clear_lease(sess.get("instance_id"))
+def _release_user_session(key, lease_id=None):
+    """End the phone session kept under `key` (the owner id, or `_phone_session_key`).
+
+    With `lease_id`, only while it is still that lease: the background pass
+    must not end the lease that replaced a lapsed one.
+    """
+    with _camera_hosts_lock:
+        lock = _camera_hosts.lock if _camera_hosts is not None else contextlib.nullcontext()
+    with lock:
+        with _user_sessions_lock:
+            sess = _user_sessions.get(key)
+            if not sess or (lease_id is not None and sess.get("lease_id") != lease_id):
+                return None
+            _user_sessions.pop(key, None)
+        _persist("user_sessions", key, None)
+        _clear_lease(sess.get("instance_id"))
+    owner_user_id = sess.get("owner_user_id", key)
     if sess.get("lease_id"):
         # Releasing the phone ends every ticket and stream that routed to it.
         _tickets.revoke_lease(sess["lease_id"])
@@ -2333,6 +2588,10 @@ def _release_user_session(owner_user_id):
     # Per-owner /data: stop the container and lock the owner's volume. A
     # per-instance instance has no data_source, so this is a no-op for it.
     _detach_instance_id(sess.get("instance_id"))
+    with _instances_lock:
+        inst = _instances.get(sess.get("instance_id"))
+    if cam.CameraHosts.is_mine(inst):
+        camera_hosts().end_key(inst, sess.get("lease_id"))
     logger.info("Released session owner=%s instance=%s", owner_user_id, sess.get("instance_id"))
     return sess
 
@@ -2379,6 +2638,8 @@ def create_session():
         )
     except bp.LeaseError as exc:  # includes user_volumes.VolumeError (507 host_disk_low, ...)
         return jsonify({"error": str(exc), "code": exc.code, **(getattr(exc, "extra", None) or {})}), exc.status
+    except cam.NotReady as exc:  # no camera phone now: one is being made, or none is free
+        return _camera_answer(exc.res)
     except PhoneWaking as exc:  # a new phone on a hibernated host: started first, asked on the retry
         return exc.response
     except ValueError as exc:
@@ -2398,9 +2659,22 @@ def create_session():
     # The session (and its lease) stand while a hibernated host wakes; the
     # caller retries POST /sessions, which renews it, until this is 2xx.
     gate = _wake_gate(sess.get("instance_id"))
+    with _instances_lock:
+        inst = _instances.get(sess.get("instance_id"))
+    if cam.CameraHosts.is_mine(inst):
+        key = _phone_session_key(owner, purpose, runtime)
+        if gate is not None:
+            if gate.get_json()["status"] == "unavailable":
+                _release_user_session(key, lease_id=sess["lease_id"])  # a phone that cannot start is not held
+            return gate
+        try:
+            camera_hosts().ensure_key(inst, sess["lease_id"], still_leased=lambda: _phone_lease_live(sess))
+        except cam.NotReady as exc:
+            _release_user_session(key, lease_id=sess["lease_id"])
+            return _camera_answer(exc.res)
     if gate is not None:
         return gate
-    body = {"success": True, "session": sess, "created": created}
+    body = {"success": True, "session": _session_view(sess), "created": created}
     body.update(_phone_ticket_body(sess))
     return jsonify(body), (201 if created else 200)
 
@@ -2426,14 +2700,48 @@ def get_session(owner_user_id):
         if not sess:
             return jsonify({"error": "session not found"}), 404
         return jsonify(bp.public_view(sess))
-    with _user_sessions_lock:
-        sess = _user_sessions.get(owner_user_id)
+    key, sess = _phone_session(owner_user_id, purpose, runtime)
     if not sess:
         return jsonify({"error": "session not found"}), 404
     if sess.get("instance_id") and not _is_lease_valid(sess["instance_id"], owner=owner_user_id):
-        _release_user_session(owner_user_id)
+        _release_user_session(key)
         return jsonify({"error": "session expired"}), 404
-    return jsonify(sess)
+    return jsonify(_session_view(sess))
+
+
+@app.route("/sessions/<owner_user_id>/ingest", methods=["GET"])
+def get_session_ingest(owner_user_id):
+    """Is a stream arriving at this owner's camera phone, and where to send one.
+
+    An owner without a live camera lease, whoever else has one, gets the 404
+    of any missing session.
+    """
+    _, sess = _phone_session(owner_user_id, PURPOSE_CAMERA)
+    if not sess or sess.get("purpose") != PURPOSE_CAMERA or not _phone_lease_live(sess):
+        return jsonify({"error": "session not found"}), 404
+    gate = _wake_gate(sess["instance_id"])
+    if gate is not None:
+        return gate
+    ingest = _session_view(sess).get("ingest") or {}
+    if not ingest.get("stream_key"):
+        # Leased while its host was starting; POST /sessions sets the key and hands the phone over.
+        return _camera_answer({"status": "waking", "code": "waking", "http_status": 503, "eta_seconds": 10,
+                               "retry_after": 5, "message": "The cloud phone is almost ready, about 1 min"})
+    with _instances_lock:
+        inst = _instances.get(sess["instance_id"])
+    try:
+        seen = _control_get(inst["api_url"], "/ingest", instance=inst)
+        if not isinstance(seen, dict) or not isinstance(seen.get("publishing"), bool):
+            raise ValueError("the answer carries no publishing")
+    except Exception as exc:  # noqa: BLE001 - anything that is not a failed phone call is raised again
+        failure = _control_failure(exc)
+        if failure is None:
+            raise
+        logger.error("Asking a camera phone whether a stream arrives failed instance=%s code=%s; check GET /ingest "
+                     "on its Control API", sess["instance_id"], failure[0]["code"])
+        return jsonify({"success": False, **failure[0]}), failure[1]
+    return jsonify({"success": True, "publishing": seen["publishing"], "since": seen.get("since"),
+                    "server": ingest["server"], "stream_key": ingest["stream_key"]})
 
 
 @app.route("/sessions/<owner_user_id>", methods=["DELETE"])
@@ -2451,11 +2759,29 @@ def delete_session(owner_user_id):
         # The profile stays: release is not deletion (DELETE /profiles/<owner>).
         # `released` is a yes or no; what was released is under `session`, as for a phone.
         return jsonify({"success": True, "released": True, "session": bp.public_view(sess), "profile_kept": True})
-    sess = _release_user_session(owner_user_id)
+    key, sess = _phone_session(owner_user_id, purpose, runtime)
+    sess = _release_user_session(key) if sess else None
     if not sess:
         return jsonify({"error": "session not found"}), 404
     # `released` is a yes or no (OSLO reads `release.released === true`); the session it released is `session`.
     return jsonify({"success": True, "session": sess, "released": True})
+
+
+# ---- for the operator: OSLO polls these and mails the admin address ---------
+
+@app.route("/admin/spend", methods=["GET"])
+def admin_spend():
+    """This month's ESTIMATED cost of the camera hosts, and each host's state."""
+    return jsonify(camera_hosts().spend())
+
+
+@app.route("/admin/alerts", methods=["GET"])
+def admin_alerts():
+    try:
+        after = int(request.args.get("after") or 0)
+    except ValueError:
+        return jsonify({"error": "after must be an integer"}), 400
+    return jsonify(camera_hosts().alerts.after(after))
 
 
 # ==========================================================================
@@ -2543,9 +2869,8 @@ def _lease_check(record):
             return False, "browser lease expired"
         return True, None
     if record.get("kind") == "phone":
-        with _user_sessions_lock:
-            sess = _user_sessions.get(owner)
-        if not sess or sess.get("lease_id") != lease_id:
+        sess = _phone_session_by_lease(owner, lease_id)
+        if not sess:
             return False, "phone lease released or reassigned"
         if not _is_lease_valid(sess.get("instance_id"), owner=owner):
             return False, "phone lease expired"
@@ -2593,6 +2918,8 @@ def init_state(path=None):
             sess.setdefault("slot", bp.DEFAULT_SLOT)
             sess.setdefault("isolation_key", f"{sess.get('owner_token') or bp.owner_token(sess.get('owner_user_id'))}/{sess['slot']}")
     _tickets.load()
+    if _camera_hosts is not None:
+        _load_camera_state(_camera_hosts)
     logger.info(
         "State %s: instances=%d leases=%d phone_sessions=%d browser_sessions=%d",
         "loaded from " + path if path and path != ":memory:" else "in memory only",
@@ -2877,9 +3204,10 @@ def mint_ticket():
         if not sess:
             return jsonify({"error": "no browser lease for this owner", "code": "no_such_lease"}), 404
         return jsonify({"success": True, **_browser_ticket_body(sess, ttl)}), 201
+    _, sess = _phone_session(owner, data.get("purpose"), data.get("runtime"))
+    sess = _phone_session_by_lease(owner, data.get("lease_id")) or sess
     with _user_sessions_lock:
-        sess = _user_sessions.get(owner)
-        foreign = any(s.get("lease_id") == data.get("lease_id") and o != owner
+        foreign = any(s.get("lease_id") == data.get("lease_id") and s.get("owner_user_id", o) != owner
                       for o, s in _user_sessions.items())
     if foreign:
         return jsonify({"error": "that lease belongs to another account", "code": "forbidden"}), 403
@@ -2915,8 +3243,7 @@ def kill_session_streams(owner_user_id):
         except bp.LeaseError as exc:
             return jsonify({"error": str(exc), "code": exc.code}), exc.status
     else:
-        with _user_sessions_lock:
-            sess = _user_sessions.get(owner_user_id)
+        _, sess = _phone_session(owner_user_id, purpose, runtime)
     if not sess or not sess.get("lease_id"):
         return jsonify({"error": "session not found"}), 404
     revoked = _tickets.revoke_lease(sess["lease_id"])
@@ -3016,8 +3343,7 @@ def _ticket_or_error(kind, lease_id=None):
 
 
 def _phone_instance_for(record):
-    with _user_sessions_lock:
-        sess = _user_sessions.get(record["owner"])
+    sess = _phone_session_by_lease(record["owner"], record["lease_id"])
     inst_id = (sess or {}).get("instance_id")
     with _instances_lock:
         inst = _instances.get(inst_id)
@@ -3056,7 +3382,10 @@ def relay_phone(sub):
     if err:
         return err
     sub = sub.strip("/")
-    if ".." in sub.split("/") or "://" in sub or sub.split("/")[0] in _PHONE_DENY:
+    parts = [p for p in sub.split("/") if p]
+    # A "." segment is refused too: `requests` drops it, so "./config" would reach the phone as "config".
+    # The orchestrator alone sets the lease's stream key (ingest/key).
+    if "." in parts or ".." in parts or "://" in sub or (parts and parts[0] in _PHONE_DENY) or parts == ["ingest", "key"]:
         return jsonify({"error": "path not relayed", "code": "path_denied"}), 403
     verb = f"{request.method} {'/'.join(sub.split('/')[:2])}"
     if not _limiter.allow(record["lease_id"]):
@@ -3308,6 +3637,7 @@ def health():
         "sessions": sessions,
         "max_instances": ORCH_MAX_INSTANCES,
         "phone_provider": _provider_health(),
+        **({"camera_provider": camera_hosts().health()} if _camera_managed() else {}),
         "pool": {**pool, bp.PURPOSE_BROWSER: _browser_pool_snapshot()},
         "isolation": {
             "state": "persistent" if getattr(_store, "persistent", False) else "memory",
@@ -3344,13 +3674,19 @@ def reconcile_oci_phones():
 def main():
     host = os.environ.get("ORCH_HOST", "127.0.0.1")
     port = int(os.environ.get("ORCH_PORT", "8090"))
-    why = startup_refusal(host, ORCH_API_TOKEN) or volume_config_refusal() or provider_config_refusal()
+    why = startup_refusal(host, ORCH_API_TOKEN) or volume_config_refusal() or provider_config_refusal() \
+        or camera_config_refusal()
     if why:
         logger.error(why)
         raise SystemExit(2)
     init_state(ORCH_STATE_DB or ":memory:")
     if _phone_provider() == "oci":
         reconcile_oci_phones()
+    if _camera_managed():
+        # The first pass compares the records with the cloud (nothing is terminated), then it meters every minute.
+        threading.Thread(target=_camera_loop, name="camera-hosts", daemon=True).start()
+        logger.info("Camera hosts on: at most %d, estimated limit $%.2f a month",
+                    camera_provider().config["max_instances"], camera_hosts().meter.config["month_usd"])
     if _volumes_enabled():
         threading.Thread(target=_volume_sampler, name="volume-sampler", daemon=True).start()
         logger.info("Per-owner volumes on: phone_data=%s browser_profile=%s root=%s",

@@ -48,7 +48,7 @@ instance per automation phone from a custom image, through the OCI Python
 SDK, authenticated as the orchestrator instance (instance principal), on the
 private subnet only. Default off; set `ORCH_PHONE_PROVIDER=oci` to turn it on.
 It applies to automation (Redroid) phones in every `ORCH_DEPLOY_MODE`; camera
-phones are unchanged.
+phones have their own switch ([below](#camera-phones-on-demand-orch_camera_provideroci)).
 
 Prerequisites, all the founder's to do once (the OSLO repo's `deploy/oci/`
 scripts do them step by step and are documented in its
@@ -112,6 +112,100 @@ back to `~/.oci/config` (`ORCH_OCI_CONFIG`, `ORCH_OCI_PROFILE`), and
 `/health` says which was used under `phone_provider.auth`. The offline suite
 `oci-provider` tests all of this against a fake SDK.
 
+## Camera phones on demand (`ORCH_CAMERA_PROVIDER=oci`)
+
+A camera phone (Cuttlefish, fed from OBS over RTMP) needs an x86 host with KVM;
+an A1 host cannot run it, and an Arm shape is refused at start-up. With
+`ORCH_CAMERA_PROVIDER=oci` the orchestrator creates such a host when somebody
+asks for a camera phone, stops it when idle, starts it on the next request and
+estimates what it costs. Code: `orchestrator/camera_hosts.py`,
+`orchestrator/spend.py`, and the same `providers/oci_compute.py` and
+`hibernate.py` as above. API:
+[Camera phones on demand](api/orchestrator.md#camera-phones-on-demand). Tests:
+suites `camera-hosts` and `spend` (fake OCI, fake phone). **Not tried against a
+real OCI tenancy or a real phone yet.**
+
+### Setting it up
+
+1. **IAM**, the owner's step: the policy of the section above for the
+   orchestrator's dynamic group, in the camera hosts' compartment. The calls
+   made:
+
+   | Call | Permission |
+   |---|---|
+   | `LaunchInstance` | `INSTANCE_CREATE`, `INSTANCE_IMAGE_READ`, `SUBNET_ATTACH`, `VNIC_CREATE`, `VNIC_ATTACH`, and with a network security group `NETWORK_SECURITY_GROUP_UPDATE_MEMBERS` and `VNIC_ASSOCIATE_NETWORK_SECURITY_GROUP` |
+   | `GetInstance`, `ListInstances` | `INSTANCE_READ`, `INSTANCE_INSPECT` |
+   | `InstanceAction` (`START`, `SOFTSTOP`, `STOP`) | `INSTANCE_POWER_ACTIONS` |
+   | `ListVnicAttachments`, `GetVnic` | `VNIC_ATTACHMENT_READ`, `VNIC_READ` |
+   | `TerminateInstance` (a new host that never worked; `DELETE /instances/<id>`) | `INSTANCE_DELETE`, `VNIC_DELETE`, `VNIC_DETACH`, `SUBNET_DETACH` |
+   | `ListAvailabilityDomains` (only with no availability domain set) | `COMPARTMENT_INSPECT` |
+
+   In verbs: `manage instance-family`, `use virtual-network-family`,
+   `use volume-family`, `read instance-images`, `inspect compartments`. The `LaunchInstance` row was
+   compared with a search summary of OCI's Core Services policy reference on
+   2026-12-24; the other rows are from memory. No row was checked by a real
+   call. The verbs are the ones the automation provider documents.
+2. **An x86 custom image** of a configured cuttlefish-cloud-phone host, with
+   its Control API token equal to `ORCH_CONTROL_API_TOKEN` and the ingest
+   routes (`GET /ingest`, `POST /ingest/key`).
+3. **A public subnet**, because OBS publishes to the host's public address.
+   Use a network security group (`ORCH_CAMERA_OCI_NSG_IDS`) that lets in TCP
+   1935 from the people who stream and TCP 8080 (the Control API) **only from
+   the orchestrator's private address**. Without one the subnet's security
+   list decides. RTMP is not encrypted: the stream and its key can be read on
+   the way.
+4. In `/etc/cloud-phone/orchestrator.env`:
+
+   | Variable | Default | |
+   |---|---|---|
+   | `ORCH_CAMERA_PROVIDER` | unset | `oci` turns this on |
+   | `ORCH_CAMERA_OCI_IMAGE_ID` | required | |
+   | `ORCH_CAMERA_OCI_COMPARTMENT_ID`, `_SUBNET_ID`, `_AVAILABILITY_DOMAIN`, `_PROVIDER_AUTH`, `_CONFIG`, `_PROFILE` | the shared `ORCH_OCI_…` | Where, and how to sign in |
+   | `ORCH_CAMERA_OCI_NSG_IDS` | none | Comma-separated |
+   | `ORCH_CAMERA_OCI_SHAPE`, `_OCPUS`, `_MEMORY_GB` | `VM.Standard.E5.Flex`, 4, 32 | |
+   | `ORCH_CAMERA_OCI_MAX_INSTANCES` | 1 | Hosts that exist, stopped ones included |
+   | `ORCH_CAMERA_OCI_MAX_LAUNCHES_PER_HOUR` | 2 | Creations tried, failures included |
+   | `ORCH_CAMERA_OCI_RUNNING_TIMEOUT`, `_HEALTH_TIMEOUT` | 300, 900 s | Also what a start may take until the phone is healthy |
+   | `ORCH_CAMERA_OCI_POLL_SECONDS`, `_PHONE_PORT`, `_NAME_PREFIX` | 5, 8080, `oslo-camera` | |
+   | `ORCH_CAMERA_USD_PER_HOUR` | 0.184 | The rate of the estimate |
+   | `ORCH_CAMERA_MONTH_USD` | 20 | The monthly limit of the estimate |
+   | `ORCH_CAMERA_LONG_LEASE_HOURS` | 4 | |
+
+   `ORCH_STATE_DB` must be set and hibernation must not be off (`HIBERNATE=0`,
+   or another `ORCH_HIBERNATE_OCI_AUTH`), or the orchestrator refuses to start.
+   The camera hosts need no entry in `ORCH_HIBERNATE_ALLOWLIST`; the hard
+   denylist and self-protection still apply to them. The idle window is
+   `HIBERNATE_IDLE_MIN`, shared with the other hosts.
+
+### What it does
+
+- **Which host.** The person's live lease; then a host free for them: the one
+  holding their phone state first, running before stopped; then a new one.
+  A host that held one person's state is never given to another, so with the
+  default cap of 1 **the camera phone serves the first person who used it**
+  until the cap is raised or `DELETE /instances/<id>` removes the host.
+- **Creation** runs in the background. A new instance that never becomes a
+  healthy phone is terminated (nobody has used it). If that fails too it is
+  kept, counted, and stopped when idle.
+- **Restart.** Camera hosts carry the tag `oslo-role=camera-phone`. None is
+  terminated at start-up. One the records do not know is kept, stopped when
+  idle, counted against the cap and given to nobody, and an alert says so: whose
+  state is on it cannot be told. Delete it in the OCI console if nobody needs it.
+- **Stopped, not deleted.** The disk with the person's phone state stays and
+  is billed while the host is stopped.
+
+### The estimate
+
+`GET /admin/spend` is an **estimate**: the time each host was seen running
+times `ORCH_CAMERA_USD_PER_HOUR`, by UTC month. The default 0.184 is the list
+price of 4 OCPU (4 × 0.03) and 32 GB (32 × 0.002) of E5.Flex as last known;
+check it against your price list. Not included: boot volumes (also while
+stopped), network traffic, taxes, free allowances. It survives restarts: time
+the orchestrator was down counts if the host is found running, and at most 15
+minutes of it if the host is found stopped. At the limit no host is created or
+started; one in use is not cut off, so a long lease can go past it. The real
+bill is in OCI's cost analysis; an OCI budget alert is a good second line.
+
 ## Hibernate idle phone hosts (`ORCH_HIBERNATE_ALLOWLIST`)
 
 A running A1.Flex phone host bills all the time. A stopped one bills only its
@@ -123,7 +217,8 @@ the stopping and starting. Code: `orchestrator/hibernate.py`. Tests: suite
 `hibernate` (fake OCI).
 
 **Off by default.** With `ORCH_HIBERNATE_ALLOWLIST` empty, nothing happens
-and no OCI call is made. `HIBERNATE=0` (or `ORCH_HIBERNATE=0`) turns it off
+and no OCI call is made, unless camera phones on demand are on (above): then
+the loop runs for the hosts the orchestrator created. `HIBERNATE=0` (or `ORCH_HIBERNATE=0`) turns it off
 even when the allowlist is set.
 
 ### Setting it up

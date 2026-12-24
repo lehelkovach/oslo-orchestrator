@@ -82,8 +82,10 @@ class FakeCompute:
 
     def get_instance(self, ocid):
         self.get_calls += 1
-        inst = self.world["instances"][ocid]
-        plan = self.world["state_plan"].get(ocid) or []
+        inst = self.world["instances"].get(ocid)
+        if inst is None:
+            raise FakeServiceError(404, "NotAuthorizedOrNotFound", "not found")
+        plan = self.world.setdefault("state_plan", {}).get(ocid) or []
         if plan:
             inst.lifecycle_state = plan.pop(0)
         return types.SimpleNamespace(data=inst)
@@ -100,8 +102,22 @@ class FakeCompute:
         if inst is not None:
             inst.lifecycle_state = "TERMINATING"
 
+    def instance_action(self, ocid, action):
+        """Power actions, for the hibernator over the same world. START and STOP finish at once."""
+        self.world.setdefault("actions", []).append((ocid, action))
+        error = (self.world.get("action_errors") or {}).get(action)
+        if error:
+            raise error
+        assert action in ("START", "SOFTSTOP", "STOP"), action
+        self.world["state_plan"][ocid] = []
+        inst = self.world["instances"][ocid]
+        inst.lifecycle_state = "RUNNING" if action == "START" else "STOPPED"
+        return types.SimpleNamespace(data=inst)
+
     def list_instances(self, compartment_id):
         assert compartment_id == FAKE_COMPARTMENT
+        if self.world.get("list_error"):
+            raise self.world["list_error"]
         return types.SimpleNamespace(data=list(self.world.get("instances", {}).values()))
 
 
@@ -111,7 +127,7 @@ class FakeVnet:
 
     def get_vnic(self, vnic_id):
         ip = self.world.get("private_ip", "10.0.1.200")
-        return types.SimpleNamespace(data=_Model(id=vnic_id, private_ip=ip))
+        return types.SimpleNamespace(data=_Model(id=vnic_id, private_ip=ip, public_ip=self.world.get("public_ip")))
 
 
 class FakeIdentity:

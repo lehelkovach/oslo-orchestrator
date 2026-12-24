@@ -25,6 +25,11 @@ Design rules, in order of importance:
    without one falls back to `~/.oci/config` (`ORCH_OCI_CONFIG` /
    `ORCH_OCI_PROFILE`). Which one was used is reported, never the key.
 
+The camera phones (`ORCH_CAMERA_PROVIDER=oci`, orchestrator/camera_hosts.py)
+use the same class with `camera_config_from_env()`: an x86 shape, a public
+address for the video stream, their own role tag and caps, and `keep_hosts`,
+which means a host found at boot is never terminated.
+
 The `oci` SDK is imported lazily and can be replaced (`sdk=`) so the tests
 run without it and without a network.
 """
@@ -45,6 +50,10 @@ TAG_OWNER = "oslo-owner"
 TAG_ROLE = "oslo-role"
 TAG_CREATED = "oslo-created"
 ROLE_PHONE = "phone"
+# Its own role, so the automation clean-up at boot (which terminates orphans)
+# never sees a camera host.
+ROLE_CAMERA = "camera-phone"
+CAMERA_PREFIX = "ORCH_CAMERA_OCI_"
 TERMINAL_STATES = {"TERMINATED", "TERMINATING"}
 
 _OWNER_TAG_RE = re.compile(r"[^A-Za-z0-9_.-]+")
@@ -96,8 +105,56 @@ def config_from_env(env=None):
     }
 
 
+# What a camera host takes from the shared ORCH_OCI_* when its own is unset.
+_CAMERA_SHARED = ("SUBNET_ID", "COMPARTMENT_ID", "AVAILABILITY_DOMAIN", "PROVIDER_AUTH", "CONFIG", "PROFILE")
+_CAMERA_DEFAULTS = {
+    "OCPUS": "4", "MEMORY_GB": "32", "MAX_INSTANCES": "1", "MAX_LAUNCHES_PER_HOUR": "2",
+    "HEALTH_TIMEOUT": "900", "NAME_PREFIX": "oslo-camera",
+}
+_CAMERA_OWN = ("IMAGE_ID", "RUNNING_TIMEOUT", "POLL_SECONDS", "PHONE_PORT")
+_ARM_SHAPE_RE = re.compile(r"\.A\d+\.", re.I)
+
+
+def camera_config_from_env(env=None):
+    """Read `ORCH_CAMERA_OCI_*`, falling back to the shared `ORCH_OCI_*` for where and how to sign in."""
+    env = os.environ if env is None else env
+    own = {}
+    for key in (*_CAMERA_SHARED, *_CAMERA_DEFAULTS, *_CAMERA_OWN):
+        value = (env.get(CAMERA_PREFIX + key) or "").strip()
+        if not value and key in _CAMERA_SHARED:
+            value = (env.get("ORCH_OCI_" + key) or "").strip()
+        value = value or _CAMERA_DEFAULTS.get(key, "")
+        if value:
+            own["ORCH_OCI_" + key] = value
+    try:
+        config = config_from_env(own)
+    except ProviderError as exc:
+        raise ProviderError(exc.code, str(exc).replace("ORCH_OCI_", CAMERA_PREFIX), exc.status) from exc
+    config.update({
+        "camera": True,
+        "shape": (env.get(CAMERA_PREFIX + "SHAPE") or "").strip() or "VM.Standard.E5.Flex",
+        "nsg_ids": [n.strip() for n in (env.get(CAMERA_PREFIX + "NSG_IDS") or "").split(",") if n.strip()],
+        "assign_public_ip": True,
+        "role": ROLE_CAMERA,
+        "keep_hosts": True,
+    })
+    return config
+
+
 def validate(config):
     """The config refusal (a string) or None. Checked at startup, before any launch."""
+    why = _validate(config)
+    if not config.get("camera"):
+        return why
+    if why:
+        return why.replace("ORCH_PHONE_PROVIDER", "ORCH_CAMERA_PROVIDER").replace("ORCH_OCI_", CAMERA_PREFIX)
+    if _ARM_SHAPE_RE.search(config["shape"]):
+        return (f"{CAMERA_PREFIX}SHAPE={config['shape']} is an Arm shape; the camera phone (Cuttlefish) needs "
+                "an x86 shape with KVM, such as VM.Standard.E5.Flex")
+    return None
+
+
+def _validate(config):
     for key, var in (("image_id", "ORCH_OCI_IMAGE_ID"), ("subnet_id", "ORCH_OCI_SUBNET_ID"),
                      ("compartment_id", "ORCH_OCI_COMPARTMENT_ID")):
         if not config.get(key):
@@ -159,6 +216,10 @@ class OciComputeProvider(PhoneProvider):
         # against ORCH_OCI_MAX_INSTANCES before any call is made.
         self._live = {}
         self._launch_times = collections.deque()
+
+    @property
+    def _role(self):
+        return self.config.get("role", ROLE_PHONE)
 
     # ------------------------------------------------------------------ sdk
     def _module(self):
@@ -277,7 +338,7 @@ class OciComputeProvider(PhoneProvider):
             availability_domain=availability_domain,
             compartment_id=self.config["compartment_id"],
             display_name=name,
-            shape=SHAPE,
+            shape=self.config.get("shape", SHAPE),
             shape_config=models.LaunchInstanceShapeConfigDetails(
                 ocpus=self.config["ocpus"], memory_in_gbs=self.config["memory_gb"],
             ),
@@ -285,20 +346,24 @@ class OciComputeProvider(PhoneProvider):
                 source_type="image", image_id=self.config["image_id"],
             ),
             create_vnic_details=models.CreateVnicDetails(
-                subnet_id=self.config["subnet_id"], assign_public_ip=False, display_name=name,
+                subnet_id=self.config["subnet_id"], display_name=name,
+                assign_public_ip=bool(self.config.get("assign_public_ip")),
+                **({"nsg_ids": list(self.config["nsg_ids"])} if self.config.get("nsg_ids") else {}),
             ),
             freeform_tags={
                 TAG_OWNER: owner_tag(owner),
-                TAG_ROLE: ROLE_PHONE,
+                TAG_ROLE: self._role,
                 TAG_CREATED: _iso_now(self._clock),
             },
         )
 
-    def launch(self, owner, name=None):
+    def launch(self, owner, name=None, on_accepted=None):
         """Launch one phone for `owner`; return the record the orchestrator stores.
 
         Order: caps -> launch -> wait RUNNING -> private IP -> wait /health.
         A wait that gives up terminates the instance and raises.
+        `on_accepted(record)` is called once OCI has accepted the launch, when
+        the instance starts to cost money; the record is filled in later.
         """
         self._check_caps()
         # The attempt is counted first: a launch that fails still spent a slot
@@ -314,7 +379,7 @@ class OciComputeProvider(PhoneProvider):
             "name": name,
             "owner_tag": details.freeform_tags[TAG_OWNER],
             "image_id": self.config["image_id"],
-            "shape": SHAPE,
+            "shape": details.shape,
             "ocpus": self.config["ocpus"],
             "memory_gb": self.config["memory_gb"],
             "created": details.freeform_tags[TAG_CREATED],
@@ -322,14 +387,20 @@ class OciComputeProvider(PhoneProvider):
         }
         self._live[ocid] = record
         logger.info("OCI launch requested name=%s ocid=%s owner_tag=%s", name, ocid, record["owner_tag"])
+        if on_accepted is not None:
+            on_accepted(record)
         try:
             self._wait_running(ocid)
+            if self.config.get("assign_public_ip"):
+                record["public_ip"] = self._wait_public_ip(ocid)
             ip = self._private_ip(ocid)
             record["private_ip"] = ip
             record["api_url"] = f"http://{ip}:{self.config['api_port']}"
             self._wait_health(record["api_url"])
         except ProviderError as exc:
             terminated = self._terminate_quietly(ocid)
+            if not terminated and self.config.get("keep_hosts"):
+                self._live[ocid] = record  # still there and still costing money: it counts
             exc.extra.update({"instance_ocid": ocid, "terminated": terminated})
             exc.args = (f"{exc.args[0]}; instance {'terminated' if terminated else 'NOT terminated'}",)
             raise
@@ -355,7 +426,7 @@ class OciComputeProvider(PhoneProvider):
                 )
             self._sleep(self.config["poll_seconds"])
 
-    def _private_ip(self, ocid):
+    def _vnic(self, ocid):
         c = self.clients()
         attachments = self._call(
             "list_vnic_attachments", c["compute"].list_vnic_attachments,
@@ -364,8 +435,25 @@ class OciComputeProvider(PhoneProvider):
         attached = [a for a in attachments if getattr(a, "lifecycle_state", "ATTACHED") == "ATTACHED"]
         if not attached:
             raise ProviderError("oci_error", "instance has no attached VNIC", 502)
-        vnic = self._call("get_vnic", c["vnet"].get_vnic, attached[0].vnic_id).data
-        ip = getattr(vnic, "private_ip", None)
+        return self._call("get_vnic", c["vnet"].get_vnic, attached[0].vnic_id).data
+
+    def addresses(self, ocid):
+        """The instance's addresses as OCI has them now: {"private_ip", "public_ip"} (None when it has none)."""
+        vnic = self._vnic(ocid)
+        return {"private_ip": getattr(vnic, "private_ip", None), "public_ip": getattr(vnic, "public_ip", None)}
+
+    def _wait_public_ip(self, ocid):
+        deadline = self._clock() + min(60, self.config["running_timeout"])
+        while True:
+            ip = self.addresses(ocid)["public_ip"]
+            if ip:
+                return ip
+            if self._clock() >= deadline:
+                raise ProviderError("oci_error", "the instance got no public IP (is the subnet public?)", 502)
+            self._sleep(self.config["poll_seconds"])
+
+    def _private_ip(self, ocid):
+        ip = getattr(self._vnic(ocid), "private_ip", None)
         if not ip:
             raise ProviderError("oci_error", "VNIC has no private IP", 502)
         return ip
@@ -414,6 +502,21 @@ class OciComputeProvider(PhoneProvider):
         """Drop an instance from the live count without an API call (it is gone)."""
         self._live.pop(instance_ocid, None)
 
+    def lifecycle(self, ocid):
+        """The instance's state in OCI. TERMINATED too when OCI no longer lists it."""
+        try:
+            return self._call("get_instance", self.clients()["compute"].get_instance, ocid).data.lifecycle_state
+        except ProviderError as exc:
+            # OCI gives 404 for "gone" and for "not allowed" alike. The list
+            # working without it is what tells them apart.
+            if exc.extra.get("service_status") == 404 and all(i["instance_ocid"] != ocid for i in self.list()):
+                return "TERMINATED"
+            raise
+
+    def live(self, ocid):
+        """What this provider knows of one of its instances, or None."""
+        return self._live.get(ocid)
+
     # ----------------------------------------------------------------- list
     def list(self):
         """Phones this provider's tags mark, alive in the compartment."""
@@ -423,7 +526,7 @@ class OciComputeProvider(PhoneProvider):
         out = []
         for inst in items:
             tags = getattr(inst, "freeform_tags", None) or {}
-            if tags.get(TAG_ROLE) != ROLE_PHONE:
+            if tags.get(TAG_ROLE) != self._role:
                 continue
             if getattr(inst, "lifecycle_state", "") in TERMINAL_STATES:
                 continue
@@ -441,7 +544,9 @@ class OciComputeProvider(PhoneProvider):
 
         An orphan younger than `ORCH_OCI_ORPHAN_TTL` is kept and counted (it
         may belong to an orchestrator that is restarting), so the live cap
-        stays honest either way. Returns {"adopted", "terminated", "kept"}.
+        stays honest either way. With `keep_hosts` (camera phones) no orphan is
+        terminated, whatever its age: a person's phone state is on its disk.
+        Returns {"adopted", "terminated", "kept"}.
         """
         now = self._clock() if now is None else now
         known = set(known_ocids or ())
@@ -451,6 +556,10 @@ class OciComputeProvider(PhoneProvider):
             if ocid in known:
                 self._live.setdefault(ocid, item)
                 result["adopted"].append(ocid)
+                continue
+            if self.config.get("keep_hosts"):
+                self._live.setdefault(ocid, item)
+                result["kept"].append(ocid)
                 continue
             created = _parse_iso(item.get("created"))
             age = (now - created) if created is not None else None

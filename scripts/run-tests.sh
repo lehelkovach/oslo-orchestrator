@@ -38,6 +38,8 @@ OFFLINE_SUITES=(
     "operations-owner:tests.test_operations_owner"
     "oci-provider:tests.test_oci_compute_provider"
     "hibernate:tests.test_hibernate"
+    "camera-hosts:tests.test_camera_hosts"
+    "spend:tests.test_spend"
     "orchestrator-ready:tests.test_orchestrator_ready"
     "provider-interface:tests.test_provider_interface"
 )
