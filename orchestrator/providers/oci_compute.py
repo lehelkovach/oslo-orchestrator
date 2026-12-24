@@ -36,6 +36,7 @@ run without it and without a network.
 
 from __future__ import annotations
 
+import base64
 import collections
 import logging
 import os
@@ -56,6 +57,8 @@ ROLE_CAMERA = "camera-phone"
 CAMERA_PREFIX = "ORCH_CAMERA_OCI_"
 TERMINAL_STATES = {"TERMINATED", "TERMINATING"}
 
+# What a phone host's Control API takes as its token: one word, so it fits one line of an env file.
+_TOKEN_RE = re.compile(r"[A-Za-z0-9._~+/=-]{16,}")
 _OWNER_TAG_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 
 
@@ -115,6 +118,38 @@ _CAMERA_OWN = ("IMAGE_ID", "RUNNING_TIMEOUT", "POLL_SECONDS", "PHONE_PORT")
 _ARM_SHAPE_RE = re.compile(r"\.A\d+\.", re.I)
 
 
+class Secret:
+    """A value that never shows in a log line or a repr."""
+
+    def __init__(self, value):
+        self._value = value
+
+    def __bool__(self):
+        return bool(self._value)
+
+    def __repr__(self):
+        return "<secret>"
+
+    def reveal(self):
+        return self._value
+
+
+def token_ok(token):
+    return bool(_TOKEN_RE.fullmatch(token))
+
+
+def phone_user_data(token):
+    """cloud-init for a new phone host: the Control API token, so that no machine image holds one."""
+    return base64.b64encode(f"""#cloud-config
+write_files:
+  - path: /etc/cloud-phone/control-api.env
+    owner: root:root
+    permissions: '0600'
+    content: |
+      API_TOKEN={token}
+""".encode()).decode()
+
+
 def camera_config_from_env(env=None):
     """Read `ORCH_CAMERA_OCI_*`, falling back to the shared `ORCH_OCI_*` for where and how to sign in."""
     env = os.environ if env is None else env
@@ -137,6 +172,7 @@ def camera_config_from_env(env=None):
         "assign_public_ip": True,
         "role": ROLE_CAMERA,
         "keep_hosts": True,
+        "control_token": Secret((env.get("ORCH_CONTROL_API_TOKEN") or "").strip()),
     })
     return config
 
@@ -350,6 +386,8 @@ class OciComputeProvider(PhoneProvider):
                 assign_public_ip=bool(self.config.get("assign_public_ip")),
                 **({"nsg_ids": list(self.config["nsg_ids"])} if self.config.get("nsg_ids") else {}),
             ),
+            **({"metadata": {"user_data": phone_user_data(self.config["control_token"].reveal())}}
+               if self.config.get("control_token") else {}),
             freeform_tags={
                 TAG_OWNER: owner_tag(owner),
                 TAG_ROLE: self._role,

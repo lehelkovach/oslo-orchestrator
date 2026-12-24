@@ -7,6 +7,7 @@ tests/test_oci_compute_provider.py, the phone's Control API is `FakePhone`
 background work runs when a test says so.
 """
 
+import base64
 import logging
 import os
 import re
@@ -27,7 +28,8 @@ from tests.test_oci_compute_provider import (
 )
 
 ENV = {"ORCH_CAMERA_OCI_IMAGE_ID": FAKE_IMAGE, "ORCH_OCI_SUBNET_ID": FAKE_SUBNET,
-       "ORCH_OCI_COMPARTMENT_ID": FAKE_COMPARTMENT, "ORCH_OCI_AVAILABILITY_DOMAIN": "fake:PHX-AD-1"}
+       "ORCH_OCI_COMPARTMENT_ID": FAKE_COMPARTMENT, "ORCH_OCI_AVAILABILITY_DOMAIN": "fake:PHX-AD-1",
+       "ORCH_CONTROL_API_TOKEN": "phone-token-of-the-tests"}
 PUBLIC_IP = "203.0.113.7"
 KEY_RE = re.compile(r"[A-Za-z0-9_-]{16,128}")  # what the phone accepts
 CLOUD_WORDS = re.compile(r"oci|oracle|host|capacity|budget|cost|\$|cap\b|limit|oslo-camera|instance", re.I)
@@ -784,6 +786,32 @@ class ConfigTests(unittest.TestCase):
         provider, world, _ = make_provider(world={"public_ip": PUBLIC_IP}, config=cfg)
         self.assertEqual(provider.launch("a")["public_ip"], PUBLIC_IP)
         self.assertEqual(world["compute"].launches[0].create_vnic_details.nsg_ids, ["nsg-a", "nsg-b"])
+
+    def test_a_new_host_gets_the_control_api_token_at_launch_and_it_is_not_logged(self):
+        token = "phone-token-0123456789abcdef"
+        cfg = ocp.camera_config_from_env({**ENV, "ORCH_CONTROL_API_TOKEN": token})
+        provider, world, _ = make_provider(world={"public_ip": PUBLIC_IP}, config=cfg)
+        with self.assertLogs("orchestrator.oci", "DEBUG") as logs:
+            provider.launch("a")
+        self.assertNotIn(token, "\n".join(logs.output) + repr(provider.config) + str(provider.__dict__))
+        user_data = base64.b64decode(world["compute"].launches[0].metadata["user_data"]).decode()
+        self.assertTrue(user_data.startswith("#cloud-config\n"))
+        self.assertIn("path: /etc/cloud-phone/control-api.env", user_data)
+        self.assertIn("permissions: '0600'", user_data)
+        self.assertIn(f"      API_TOKEN={token}\n", user_data)
+
+    def test_the_token_must_be_the_phones_own_and_fit_one_line(self):
+        self.assertIn("ORCH_CONTROL_API_TOKEN", self.refusal(ORCH_CONTROL_API_TOKEN=""))
+        for bad in ("short", "0123456789abcdef\nX: 1", "0123456789 abcdef"):
+            why = self.refusal(ORCH_CONTROL_API_TOKEN=bad)
+            self.assertIn("ORCH_CONTROL_API_TOKEN", why)
+            self.assertNotIn(bad, why)
+        self.assertIn("different", self.refusal(ORCH_API_TOKEN=ENV["ORCH_CONTROL_API_TOKEN"]))
+
+    def test_an_automation_host_is_launched_as_before(self):
+        provider, world, _ = make_provider()
+        provider.launch("a")
+        self.assertFalse(hasattr(world["compute"].launches[0], "metadata"))
 
     def test_a_host_without_a_public_address_is_not_a_camera_phone(self):
         provider, world, _ = make_provider(world={}, config=ocp.camera_config_from_env(ENV))
