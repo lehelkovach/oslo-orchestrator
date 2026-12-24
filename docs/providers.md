@@ -21,6 +21,10 @@ Kubernetes or AWS later without touching leases or routing.
 Errors are `ProviderError(code, message, status)`. A provider never retries on
 its own and never spends past its caps: a bug must not become a bill.
 
+`ORCH_CAMERA_PROVIDER=oci` uses the `oci` provider a second time, with its own
+configuration, for camera phones ([deploy-oci.md](deploy-oci.md#camera-phones-on-demand-orch_camera_provideroci)):
+there `reconcile` terminates nothing.
+
 Select one with `ORCH_PHONE_PROVIDER`. Unset, the orchestrator starts phones
 itself (`redroid-up.sh` containers or golden-image VMs, see
 [deploy-oci.md](deploy-oci.md)).

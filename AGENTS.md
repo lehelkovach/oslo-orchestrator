@@ -2,8 +2,8 @@
 
 <!-- Length budget: 1000 words, enforced by .AGENT/scripts/check.py. Keep this line. -->
 
-The control plane for cloud phones: pools of Redroid and Cuttlefish phones, per-user leases and isolation, routing a session's requests to its phone, volumes, hibernate, OCI provisioning. OSLO calls it (`CLOUD_PHONE_ORCH_URL`). The phones themselves are redroid-cloud-phone and cuttlefish-cloud-phone. People: [README.md](README.md). Commands and logs:
-[.AGENT/RUNBOOK.md](.AGENT/RUNBOOK.md). Product direction for the whole family:
+Control plane for cloud phones: Redroid and Cuttlefish pools, per-user leases and isolation, request routing, volumes, hibernate, OCI provisioning. OSLO calls it (`CLOUD_PHONE_ORCH_URL`). The phones are redroid-cloud-phone and cuttlefish-cloud-phone. People: [README.md](README.md). Commands and logs:
+[.AGENT/RUNBOOK.md](.AGENT/RUNBOOK.md). Product direction:
 OSLO's `CLAUDE.md` (osl-oc-agent).
 
 ## Commands
@@ -12,22 +12,22 @@ OSLO's `CLAUDE.md` (osl-oc-agent).
 python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements-dev.txt
 ./scripts/run-tests.sh --coverage --fail-under 80   # the gate
-./scripts/run-tests.sh --suite isolation    # one suite (names: --list)
+./scripts/run-tests.sh --suite isolation    # one suite (--list)
 python3 orchestrator/server.py              # needs ORCH_API_TOKEN
 ```
 
-Actions CI is manual-only; the local gate is what a merge needs.
+Actions CI is manual-only; merges need the local gate.
 
 ## Layout
 
 | Path | What |
 |---|---|
-| `orchestrator/server.py` | Flask app: pools, sessions, leases, relay, procedures |
-| `orchestrator/{browser_pool,user_volumes,hibernate,relay,proxy_relay,state_store,runtimes,rules,procedures}.py` | One concern each |
-| `orchestrator/providers/` | Alternative provisioners (OCI Compute) |
+| `orchestrator/server.py` | Flask: pools, sessions, leases, relay, procedures |
+| `orchestrator/{browser_pool,user_volumes,hibernate,camera_hosts,spend,relay,proxy_relay,state_store,runtimes,rules,procedures}.py` | One concern each |
+| `orchestrator/providers/` | Provisioners (OCI Compute) |
 | `orchestrator/cloudphone_logging.py` | Labelled, redacting logs (`/logs`) |
-| `tests/fixtures/` | Fake phones (`fake_control.py`, `fake_phone.py`), fake volumes, a `redroid-up.sh` stub; `phone/` holds test-only copies of phone-side modules |
-| `docs/api/orchestrator.md` | API reference — update with any route change |
+| `tests/fixtures/` | Fake phones and volumes, a `redroid-up.sh` stub; `phone/`: copies of phone-side modules |
+| `docs/api/orchestrator.md` | API reference; update with any route change |
 
 ## Start of every job
 
@@ -59,11 +59,16 @@ Always needs the owner's own words (quoted, never inferred from an ambiguous rep
 If unsure, treat an action as the second kind. Record a standing permission here with
 its date.
 
+- 2026-12-24: "Oslo can requisition a container in a OCI to host, through the
+  orchestrator, a cuttlefish cloud phone, and ... the orchestrator will manage, what's
+  idle, being used". Only this: the orchestrator creates, starts and stops its own camera
+  hosts, within its caps.
+
 ## Definition of done
 
 1. A failing test first, then the change, then that test passing.
-2. The full test run (`./scripts/run-tests.sh --coverage --fail-under 80`) is green on the exact commit being
-   merged. When other branches are open, combine them first on an integration branch
+2. The gate is green on the exact commit being merged. When other branches are open,
+   combine them first on an integration branch
    (not the main branch) and run it there too.
 3. The claim in the pull request is what the tests show and nothing more. Say what was
    not verified (live rungs need a host).
@@ -106,8 +111,6 @@ its date.
   conclusion rests on.
 
 ## Outcome check
-
-Tests guard the code, not the outcome.
 
 - Where it runs: OCI A1 host `cloud-phone-orch-6c58` (production still runs the copy from redroid-cloud-phone until the owner approves the move)
 - What to read there: `GET /health`, `GET /logs?type=ORC` and `GET /phones/<id>/logs` (needs `ORCH_API_TOKEN`); `journalctl -u cloud-phone-orchestrator`

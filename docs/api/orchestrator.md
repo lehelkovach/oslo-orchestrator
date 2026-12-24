@@ -100,10 +100,12 @@ keeps the value the lease got when it was created
 `ingest` tells you where to publish:
 
 ```json
-"ingest": {"rtmp_url": "rtmp://<host>/live/cam", "rtmp_app": "live", "stream_key": "cam", "host": "<host>"}
+"ingest": {"rtmp_url": "rtmp://<host>/live/cam", "server": "rtmp://<host>/live", "rtmp_app": "live", "stream_key": "cam", "host": "<host>"}
 ```
 
-The host is taken from the instance's `api_url`.
+The host is taken from the instance's `api_url`. With `ORCH_CAMERA_PROVIDER=oci`
+the host is the camera host's public address and the key belongs to the lease:
+see [Camera phones on demand](#camera-phones-on-demand).
 
 Errors: `400` for a missing owner or bad purpose; `409` when the phone is in
 use, the pool or instance limit is reached, or the phone is "not clean" (see
@@ -179,10 +181,71 @@ How instances are provisioned depends on `ORCH_DEPLOY_MODE`:
 | `redroid` | `redroid-up.sh` container on the next ADB port; Control API `ORCH_REDROID_API_URL` | OCI VM from `CUTTLEFISH_GOLDEN_IMAGE_ID` (required) |
 | `oci` | OCI VM from `REDROID_GOLDEN_IMAGE_ID` | OCI VM from `CUTTLEFISH_GOLDEN_IMAGE_ID` |
 
+`ORCH_CAMERA_PROVIDER=oci` overrides the camera column in every mode
+([Camera phones on demand](#camera-phones-on-demand)).
+
 `ORCH_PHONE_PROVIDER=oci` overrides the automation column in every mode: one
 OCI Compute instance per phone from `ORCH_OCI_IMAGE_ID`, through the SDK with
 an instance principal, capped by `ORCH_OCI_MAX_INSTANCES` and
 `ORCH_OCI_MAX_LAUNCHES_PER_HOUR` ([deploy-oci.md](../deploy-oci.md#phones-as-oci-instances-orch_phone_provideroci)).
+
+## Camera phones on demand
+
+With `ORCH_CAMERA_PROVIDER=oci` a `purpose: "camera"` session is served by x86
+cloud hosts the orchestrator creates, stops when idle and starts again
+([deploy-oci.md](../deploy-oci.md#camera-phones-on-demand-orch_camera_provideroci)).
+Unset, camera sessions behave as described above.
+
+A camera phone is a **second lease beside the owner's ordinary phone**: leasing
+or releasing one leaves the other alone. `GET` and `DELETE /sessions/<owner>`,
+`POST /tickets` and `POST /sessions/<owner>/kill` mean the camera one when the
+call says `purpose=camera`, otherwise the ordinary one.
+
+`POST /sessions {"owner_user_id", "purpose": "camera", "ttl_seconds"}`:
+
+| Answer | When |
+|---|---|
+| `201` / `200` with the session | Leased / renewed. `ingest` is `{"rtmp_url": "rtmp://<public ip>/live/<key>", "server": "rtmp://<public ip>/live", "stream_key": "<key>", "rtmp_app": "live", "host": "<public ip>"}` |
+| `503 {"status": "waking", "code": "waking", "eta_seconds", "retry_after", "error"}` | A stopped host is starting or a new one is being created, in the background. Repeat the request. |
+| `503 {"status": "unavailable", "code": "no_phone_free", "error": "No cloud phone is free right now. Try again later."}` | A cap (hosts, creations an hour, the monthly estimate) is reached, or every host holds another person's phone state. |
+| `503 {"status": "unavailable", "code": "start_failed", "error": "The cloud phone could not be started. Try again in a few minutes."}` | A creation or start failed, or the phone did not take its stream key. A failure is said once; the next request tries again within the caps. No lease is held. |
+
+None of these answers names a host, a cloud provider, a cost or a cap. The
+reason is in `GET /admin/alerts` and the log.
+
+**The stream key** is random for each lease (40 hex characters) and set on the
+phone (`POST /ingest/key`) before the session is answered; if that fails there
+is no session. **Renewing a live lease returns the same key and does not call
+the phone**, because setting a key ends the running stream. That holds across
+an orchestrator restart too, unless `ORCH_API_TOKEN` was changed: the key is
+derived from it and a nonce in the state store, so the store never holds the
+key itself, and after such a change the next renewal sets and returns a new
+key. After release or expiry the phone accepts no key; a phone that cannot be
+told at that moment is told on a later pass (every minute). The key is only in
+the answers of `POST /sessions`, `GET /sessions/<owner>?purpose=camera` and the
+route below, never in `GET /sessions`, `/admin/*` or a log line.
+
+`POST /instances` and `POST /instances/<id>/lease` refuse camera hosts (`409`),
+operations and procedures do not pick one without an `instance_id`, and
+`/relay/phone/ingest/key` is `403 path_denied`.
+
+| Method and path | Response |
+|---|---|
+| `GET /sessions/<owner>/ingest?purpose=camera` | For the holder of a live camera lease: `{"success": true, "publishing": bool, "since": "<UTC>" or null, "server", "stream_key"}`. `404 {"error": "session not found"}` for anybody else, whoever holds one. `503 waking` while the leased host starts. A phone that does not answer: the `502` / `504` codes of [Relay to a phone](#relay-to-a-phone). |
+| `GET /admin/spend` | `{"month": "2026-12", "usd", "limit_usd", "hosts": [{"name", "state", "in_use", "idle_seconds", "hours_month", "usd_month"}]}`. **An estimate**, not a bill: running time seen, times `ORCH_CAMERA_USD_PER_HOUR`. `state` is the host's hibernation state, `creating`, or `gone` for one deleted this month. |
+| `GET /admin/alerts?after=<seq>` | `{"alerts": [{"seq", "at", "kind", "severity", "text"}], "last_seq"}`, oldest first; the newest 500 are kept. `severity` is `warning`, `error` or `critical`. If `last_seq` is lower than the caller's own number, the state store was replaced: start again from 0. `400` if `after` is not a number. |
+
+Alert kinds: `spend_warn` (50 % and 80 % of the monthly limit) and `spend_cap`
+(100 %), each once a month for a given limit; `hosts_cap` (a request was
+refused for a cap, or a camera host without a record was found);
+`launch_failed` (a creation or start failed, or a phone refused its key);
+`capacity` (the cloud had no capacity to start a stopped host); `stop_failed`
+(an idle host is still running); `long_lease` (one lease over
+`ORCH_CAMERA_LONG_LEASE_HOURS`, once). They are for the operator: OSLO mails
+them to the admin address and shows none to a user.
+
+`GET /health` has `camera_provider: {"name", "live", "max_instances",
+"launches_last_hour", "max_launches_per_hour", "creating"}`.
 
 ## Hibernated hosts
 
