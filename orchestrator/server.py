@@ -3255,8 +3255,10 @@ def relay_phone(sub):
     if err:
         return err
     sub = sub.strip("/")
-    if ".." in sub.split("/") or "://" in sub or sub.split("/")[0] in _PHONE_DENY \
-            or [p for p in sub.split("/") if p] == ["ingest", "key"]:  # the orchestrator sets the lease's stream key
+    parts = [p for p in sub.split("/") if p]
+    # A "." segment is refused too: `requests` drops it, so "./config" would reach the phone as "config".
+    # The orchestrator alone sets the lease's stream key (ingest/key).
+    if "." in parts or ".." in parts or "://" in sub or (parts and parts[0] in _PHONE_DENY) or parts == ["ingest", "key"]:
         return jsonify({"error": "path not relayed", "code": "path_denied"}), 403
     verb = f"{request.method} {'/'.join(sub.split('/')[:2])}"
     if not _limiter.allow(record["lease_id"]):

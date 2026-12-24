@@ -574,7 +574,7 @@ class KeyTests(Base):
         self.ask()
         self.jobs.run()
         ticket = self.ask().get_json()["ticket"]
-        for path in ("ingest/key", "ingest//key"):
+        for path in ("ingest/key", "ingest//key", "ingest/./key", "./config"):
             r = self.client.post(f"/relay/phone/{path}", headers={"Authorization": f"Bearer {ticket}"},
                                  json={"stream_key": "x" * 20})
             self.assertEqual((r.status_code, r.get_json()["code"]), (403, "path_denied"), path)
