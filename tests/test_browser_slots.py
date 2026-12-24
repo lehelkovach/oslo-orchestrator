@@ -181,7 +181,12 @@ class TwoSlots(SlotBase):
         s2 = self.browser(OWNER_A, slot="swarm-2").get_json()["session"]
         r = self.release(OWNER_A, slot="swarm-1")
         self.assertEqual(r.status_code, 200, r.get_json())
-        self.assertEqual(r.get_json()["released"]["lease_id"], s1["lease_id"])
+        # `released` is a yes or no, as for a phone; the browser that was released is under `session`.
+        self.assertIs(r.get_json()["released"], True)
+        self.assertEqual(r.get_json()["session"]["lease_id"], s1["lease_id"])
+        self.assertIs(r.get_json()["profile_kept"], True)
+        for hidden in ("cdp_port", "cdp_ws_internal", "pid", "container"):
+            self.assertNotIn(hidden, r.get_json()["session"])
         self.assertEqual(self.runtime.stopped, [s1["lease_id"]])
         self.assertEqual(sorted(s["lease_id"] for s in self.listed()), sorted([main["lease_id"], s2["lease_id"]]))
         self.assertIsNone(orch._store.get("browser_sessions", orch._browser_key(OWNER_A, "swarm-1")))

@@ -309,23 +309,25 @@ class TypedTextStaysOutOfTheLogs(base.RealOrchestratorCase):
         post(f"{api}/ui/command", {"action": "text", "text": typed["relay-ui-command"]}, ticket)
         # The step runners.
         ops = [
-            post(f"{base_url}/operations", {"instance_id": inst, "steps": [
+            post(f"{base_url}/operations", {"instance_id": inst, "owner_user_id": OWNER_A, "steps": [
                 {"action": "input_text", "text": typed["operation-step"]}]}, auth).json()["operation_id"],
-            post(f"{base_url}/operations", {"instance_id": inst, "operation": "login",
+            post(f"{base_url}/operations", {"instance_id": inst, "owner_user_id": OWNER_A, "operation": "login",
                                             "app_package": "com.fake.app",
                                             "login": {"username": typed["operation-login-user"],
                                                       "password": typed["operation-login-pass"]}},
                  auth).json()["operation_id"],
         ]
-        post(f"{base_url}/procedures", {"instance_id": inst, "sync": True, "steps": [
+        post(f"{base_url}/procedures", {"instance_id": inst, "owner_user_id": OWNER_A, "sync": True, "steps": [
             {"action": "type", "text": typed["procedure-step"]}]}, auth)
-        post(f"{base_url}/procedures", {"instance_id": inst, "sync": True, "app_package": "com.fake.app",
+        post(f"{base_url}/procedures", {"instance_id": inst, "owner_user_id": OWNER_A, "sync": True,
+                                        "app_package": "com.fake.app",
                                         "login": {"username": typed["procedure-login-user"],
                                                   "password": typed["procedure-login-pass"]}}, auth)
         deadline = time.time() + 10
         for op in ops:
             while time.time() < deadline:
-                if requests.get(f"{base_url}/operations/{op}", headers=auth, timeout=5).json()["status"] == "done":
+                if requests.get(f"{base_url}/operations/{op}", headers=auth, timeout=5,
+                                params={"owner_user_id": OWNER_A}).json()["status"] == "done":
                     break
                 time.sleep(0.1)
             else:

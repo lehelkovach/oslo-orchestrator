@@ -957,17 +957,20 @@ def _golden_image_for(runtime):
     return ORCH_CUTTLEFISH_GOLDEN_IMAGE_ID or ORCH_GOLDEN_IMAGE_ID
 
 
-def _find_idle_instance(runtime, owner=None):
+def _find_idle_instance(runtime, owner=None, unowned=False):
     """An idle instance of this runtime, or None.
 
     With an `owner`: the phone that still holds that owner's state comes
     first (it is where their data is), then one this owner may take, and only
     then one that carries another tenant's state (the caller refuses it).
+    With `unowned`: only a phone that carries no owner's state.
     """
     h = hibernator()
     with _instances_lock:
         free = [i for i in _instances.values()
                 if i.get("runtime") == runtime and not _is_lease_valid(i["id"])]
+        if unowned:
+            free = [i for i in free if _is_nobodys(i["id"])]
         # A host that is up beats one that would have to be woken first.
         free.sort(key=lambda i: h.is_asleep(i))
         if owner is not None:
@@ -1158,28 +1161,22 @@ def _terminate_instance(instance_ocid: str):
     subprocess.check_call(cmd)
 
 
-def _get_or_create_instance(instance_id=None, purpose=None, runtime=None, provision=True, owner=None):
+def _get_or_create_instance(purpose=None, runtime=None, provision=True, owner=None, unowned=False):
+    """An idle phone of the runtime the purpose needs, or a new one.
+
+    `owner` is who is about to lease it (their own phone first). `unowned` is
+    for a run made for no owner: only a phone that carries no owner's state,
+    else a new one. A phone is never looked up by a caller's id here; the two
+    step runners do that in `_phone_for_run`, which checks whose it is.
+    """
     purpose = resolve_purpose(purpose, runtime)
     runtime = runtime_for_purpose(purpose)
-
-    if instance_id:
-        with _instances_lock:
-            inst = _instances.get(instance_id)
-        if not inst:
-            raise RuntimeError(f"instance not found: {instance_id}")
-        if inst.get("runtime") != runtime:
-            raise RuntimeError(
-                f"instance {instance_id} is {inst.get('runtime')} but request needs {runtime}"
-            )
-        inst["last_used"] = time.time()
-        logger.info("Using requested instance id=%s runtime=%s", inst["id"], runtime)
-        return inst
 
     if runtime == RUNTIME_CUTTLEFISH and _camera_managed():
         # An idle camera phone holds one person's state; without an owner there is nobody to check it against.
         raise RuntimeError("camera phones are created and leased with POST /sessions only")
 
-    idle = _find_idle_instance(runtime, owner=owner)
+    idle = _find_idle_instance(runtime, owner=owner, unowned=unowned)
     if idle and owner is not None and provision and not can_lease_to(idle["id"], owner) and _has_room(runtime):
         # Every idle phone carries another tenant's state and there is room
         # for a new one. Without room the caller refuses the idle one.
@@ -1192,6 +1189,127 @@ def _get_or_create_instance(instance_id=None, purpose=None, runtime=None, provis
         raise RuntimeError("phone in use")
     logger.info("No idle %s instance; provisioning purpose=%s", runtime, purpose)
     return _provision_instance(purpose=purpose, runtime=runtime, owner=owner)
+
+
+class RunRefused(Exception):
+    """An operation or procedure may not have the phone it asked for.
+
+    Neither the code nor the message says whose the phone is: a phone that is
+    another owner's reads exactly like one that does not exist.
+    """
+
+    def __init__(self, status, code, message):
+        super().__init__(message)
+        self.status = status
+        self.code = code
+
+
+def _phone_not_found():
+    return RunRefused(404, "phone_not_found", "phone not found")
+
+
+def _owner_named(source):
+    """The owner a call is made for, under the names POST /sessions takes, or None."""
+    return source.get("owner_user_id") or source.get("owner") or source.get("user_id") or None
+
+
+def _is_nobodys(instance_id):
+    """Not leased, and no owner's Android state on it (never leased, or reset since its last tenant)."""
+    return not _is_lease_valid(instance_id) and can_lease_to(instance_id, None)
+
+
+def _phone_for_run(payload):
+    """The phone `POST /operations` or `POST /procedures` runs on (docs/isolation.md).
+
+    A call that names an owner gets a phone that owner holds a lease on, and
+    nothing else: the one named by `instance_id` or `lease_id` if it is
+    theirs, else their leased phone. A call that names no owner gets a phone
+    that is nobody's: the unleased, stateless one it names, else an idle one
+    like that, else a new one. Everything else is `RunRefused`, raised before
+    anything is said about the phone that was named.
+    """
+    purpose = resolve_purpose(payload.get("purpose"), payload.get("runtime"))
+    runtime = runtime_for_purpose(purpose)
+    owner = _owner_named(payload)
+    instance_id = payload.get("instance_id")
+    lease_id = payload.get("lease_id")
+
+    if owner:
+        # At most two: the ordinary phone's and the camera phone's.
+        named = _phone_session_by_lease(owner, lease_id) if lease_id else _phone_session(owner, purpose, runtime)[1]
+        sess = dict(named or {})
+        with _instances_lock:
+            mine = [i for i in _instances.values() if _is_lease_valid(i["id"], owner=owner)]
+        if lease_id:
+            # A lease id is the id of one of the owner's own phone sessions, or it is nothing.
+            mine = [i for i in mine if sess.get("lease_id") == lease_id and sess.get("instance_id") == i["id"]]
+        if instance_id:
+            mine = [i for i in mine if i["id"] == instance_id]
+        if not mine:
+            if instance_id or lease_id:
+                raise _phone_not_found()
+            raise RunRefused(409, "no_lease", "no phone is leased to this owner; lease one with POST /sessions")
+        # Nothing named: the leased phone of the runtime asked for, the session's first.
+        mine.sort(key=lambda i: (i.get("runtime") != runtime, i["id"] != sess.get("instance_id")))
+        inst = mine[0]
+    elif lease_id:
+        raise _phone_not_found()  # a lease is an owner's, and no owner was named
+    elif instance_id:
+        with _instances_lock:
+            inst = _instances.get(instance_id)
+        if not inst or not _is_nobodys(instance_id):
+            raise _phone_not_found()
+    else:
+        return _get_or_create_instance(purpose=purpose, runtime=runtime, unowned=True)
+
+    # Only reached for the caller's own phone, or one that is nobody's.
+    if inst.get("runtime") != runtime:
+        raise RuntimeError(f"instance {inst['id']} is {inst.get('runtime')} but request needs {runtime}")
+    inst["last_used"] = time.time()
+    return inst
+
+
+def _run_refusal(kind, payload):
+    """The answer to a call that may not have the phone it names, or None.
+
+    Asked before anything is queued, so a refused call leaves no record. Only
+    a call that names an owner, an instance or a lease is asked: for those,
+    choosing the phone starts nothing. The run chooses again when it starts.
+    The log line names the caller's own owner token and the code, never the
+    instance or lease that was named.
+    """
+    for field in ("owner_user_id", "owner", "user_id", "instance_id", "lease_id"):
+        if not isinstance(payload.get(field), (str, int, type(None))):
+            return jsonify({"error": f"{field} must be a string"}), 400
+    owner = _owner_named(payload)
+    if not (owner or payload.get("instance_id") or payload.get("lease_id")):
+        return None
+    try:
+        _phone_for_run(payload)
+    except RunRefused as exc:
+        logger.warning("Refused %s for owner token=%s: code=%s; it runs on a phone the named owner holds a lease "
+                       "on (POST /sessions), or with no owner on a phone that is nobody's",
+                       kind, bp.owner_token(owner) if owner else "-", exc.code)
+        return jsonify({"error": str(exc), "code": exc.code}), exc.status
+    except (RuntimeError, ValueError):
+        return None  # the wrong runtime, an unknown purpose: the run reports it, as before
+    return None
+
+
+def _stored_run(op_id):
+    """A stored operation or procedure for the caller of `GET /operations/<id>` or `GET /procedures/<id>`.
+
+    A run made for an owner is read by naming that owner (`?owner_user_id=`);
+    for everybody else it is None, like a run that does not exist.
+    """
+    with _ops_lock:
+        op = _ops.get(op_id)
+    if not op:
+        return None
+    owner = op.get("owner_user_id")
+    if owner is not None and str(owner) != str(_owner_named(request.args) or ""):
+        return None
+    return op
 
 
 def _run_steps(api_url: str, steps, instance=None):
@@ -1281,11 +1399,8 @@ def _run_operation(op_id, payload):
         # Without the login block: it is what gets typed. The steps built from it are logged with lengths.
         logger.info("Operation started id=%s payload=%s", op_id,
                     redact({k: v for k, v in payload.items() if k != "login"}))
-        instance = _get_or_create_instance(
-            payload.get("instance_id"),
-            purpose=payload.get("purpose"),
-            runtime=payload.get("runtime"),
-        )
+        instance = _phone_for_run(payload)
+        logger.info("Operation id=%s runs on instance id=%s", op_id, instance.get("id"))
         api_url = instance["api_url"]
         _assert_phone_usable(_control_get(api_url, "/health", instance=instance), api_url)
 
@@ -1300,8 +1415,11 @@ def _run_operation(op_id, payload):
             op["result"] = {"steps": redact(steps), "results": scrub(results, hidden), "instance": instance}
             op["updated_at"] = time.time()
         logger.info("Operation complete id=%s status=done", op_id)
-    except Exception as exc:
-        logger.exception("Operation failed")
+    except Exception as exc:  # noqa: BLE001 - whatever stopped the run, the record says so
+        # One line with the class. A traceback ends with the exception's message, which can repeat what the
+        # call sent (text where a key code belongs, the phone's URL); the record keeps the scrubbed message.
+        logger.error("Operation failed id=%s (%s); the reason is in its record, GET /operations/<id>",
+                     op_id, type(exc).__name__)
         with _ops_lock:
             op["status"] = "failed"
             op["error"] = scrub(str(exc), hidden)
@@ -1315,6 +1433,9 @@ def create_operation():
         return jsonify({"error": "operation=login or steps required"}), 400
     if payload.get("operation") == "login" and not payload.get("app_package"):
         return jsonify({"error": "app_package required for login operation"}), 400
+    refusal = _run_refusal("an operation", payload)
+    if refusal is not None:
+        return refusal
 
     op_id = uuid.uuid4().hex
     op = {
@@ -1324,6 +1445,8 @@ def create_operation():
         "updated_at": time.time(),
         "payload": _stored_request(payload)
     }
+    if _owner_named(payload):
+        op["owner_user_id"] = _owner_named(payload)  # who may read it (_stored_run)
     with _ops_lock:
         _ops[op_id] = op
     logger.info("Queued operation id=%s", op_id)
@@ -1336,8 +1459,7 @@ def create_operation():
 
 @app.route("/operations/<op_id>", methods=["GET"])
 def get_operation(op_id):
-    with _ops_lock:
-        op = _ops.get(op_id)
+    op = _stored_run(op_id)
     if not op:
         return jsonify({"error": "operation not found"}), 404
     return jsonify(op)
@@ -1845,11 +1967,8 @@ def _run_procedure_operation(op_id, payload):
     # The request's passwords: replaced wherever a phone's answer or an error repeats them.
     hidden = sent_values(payload, secrets_only=True)
     try:
-        instance = _get_or_create_instance(
-            payload.get("instance_id"),
-            purpose=payload.get("purpose"),
-            runtime=payload.get("runtime"),
-        )
+        instance = _phone_for_run(payload)
+        logger.info("Procedure id=%s runs on instance id=%s", op_id, instance.get("id"))
         adapters = _build_adapters(instance)
         steps = payload.get("steps")
         if _touches_mobile(payload):
@@ -1887,8 +2006,10 @@ def _run_procedure_operation(op_id, payload):
             op["status"] = "needs_approval"
             op["error"] = str(exc)
             op["updated_at"] = time.time()
-    except Exception as exc:
-        logger.exception("Procedure failed")
+    except Exception as exc:  # noqa: BLE001 - whatever stopped the run, the record says so
+        # One line with the class and no traceback, as for an operation above.
+        logger.error("Procedure failed id=%s (%s); the reason is in its record, GET /procedures/<id>",
+                     op_id, type(exc).__name__)
         with _ops_lock:
             op["status"] = "failed"
             op["error"] = str(exc)
@@ -1900,6 +2021,9 @@ def create_procedure_run():
     payload = request.get_json() or {}
     if not payload.get("steps") and not (payload.get("app_package") or payload.get("url")):
         return jsonify({"error": "steps or app_package/url required"}), 400
+    refusal = _run_refusal("a procedure", payload)
+    if refusal is not None:
+        return refusal
 
     op_id = uuid.uuid4().hex
     with _ops_lock:
@@ -1911,6 +2035,8 @@ def create_procedure_run():
             "updated_at": time.time(),
             "payload": _stored_request(payload),
         }
+        if _owner_named(payload):
+            _ops[op_id]["owner_user_id"] = _owner_named(payload)  # who may read it (_stored_run)
     logger.info("Queued procedure id=%s surface=%s", op_id, payload.get("surface", proc.MOBILE))
 
     if payload.get("sync"):
@@ -1924,8 +2050,7 @@ def create_procedure_run():
 
 @app.route("/procedures/<op_id>", methods=["GET"])
 def get_procedure_run(op_id):
-    with _ops_lock:
-        op = _ops.get(op_id)
+    op = _stored_run(op_id)
     if not op:
         return jsonify({"error": "procedure not found"}), 404
     return jsonify(op)
@@ -2632,12 +2757,14 @@ def delete_session(owner_user_id):
         if not sess:
             return jsonify({"error": "session not found"}), 404
         # The profile stays: release is not deletion (DELETE /profiles/<owner>).
-        return jsonify({"success": True, "released": bp.public_view(sess), "profile_kept": True})
+        # `released` is a yes or no; what was released is under `session`, as for a phone.
+        return jsonify({"success": True, "released": True, "session": bp.public_view(sess), "profile_kept": True})
     key, sess = _phone_session(owner_user_id, purpose, runtime)
     sess = _release_user_session(key) if sess else None
     if not sess:
         return jsonify({"error": "session not found"}), 404
-    return jsonify({"success": True, "session": sess, "released": sess})
+    # `released` is a yes or no (OSLO reads `release.released === true`); the session it released is `session`.
+    return jsonify({"success": True, "session": sess, "released": True})
 
 
 # ---- for the operator: OSLO polls these and mails the admin address ---------

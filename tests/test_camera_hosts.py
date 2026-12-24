@@ -664,6 +664,16 @@ class IsolationTests(Base):
         self.assertEqual(self.release("alice").status_code, 404)
         self.assertEqual(self.call("GET", "/sessions/alice").get_json()["lease_id"], plain["session"]["lease_id"])
 
+    def test_a_run_lands_on_the_phone_whose_lease_it_names(self):
+        plain = self.call("POST", "/sessions", json={"owner_user_id": "alice"}).get_json()["session"]
+        camera = self.lease("alice")
+        for sess, purpose in ((plain, "automation"), (camera, "camera")):
+            for named in ({"lease_id": sess["lease_id"]}, {"instance_id": sess["instance_id"]}, {}):
+                run = {"owner_user_id": "alice", "purpose": purpose, **named}
+                self.assertEqual(orch._phone_for_run(run)["id"], sess["instance_id"], (purpose, named))
+            with self.assertRaises(orch.RunRefused):
+                orch._phone_for_run({"owner_user_id": "bob", "purpose": purpose, "lease_id": sess["lease_id"]})
+
     def test_an_owner_id_cannot_name_somebodys_camera_session(self):
         self.lease("alice")
         r = self.call("POST", "/sessions", json={"owner_user_id": "alice\x1fcamera"})

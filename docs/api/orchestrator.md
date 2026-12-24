@@ -146,7 +146,7 @@ asked.
 |---|---|
 | `GET /sessions` | `{"count", "sessions": [...]}` |
 | `GET /sessions/<owner_user_id>` | The session, or `404` if missing or expired |
-| `DELETE /sessions/<owner_user_id>` | Releases the lease: `{"success", "session", "released"}`. The phone's data is not wiped. |
+| `DELETE /sessions/<owner_user_id>` | Releases the lease: `{"success": true, "released": true, "session": {...}}`. `released` is a yes or no; the session that was released is under `session`. Before 2026-12-22 `released` held the session object. The phone's data is not wiped. |
 
 ### `GET /pool`
 
@@ -334,6 +334,32 @@ Returns `202 {"operation_id", "status": "queued"}`. Poll
 `GET /operations/<op_id>` for `status` (`queued`, `running`, `done`,
 `failed`), `result` and `error`.
 
+**Whose phone it runs on** (the same for `POST /procedures`; full description
+in [isolation.md](../isolation.md#operations-and-procedures-whose-phone-a-run-may-use)).
+Optional fields: `owner_user_id` (also `owner`, `user_id`), `instance_id`,
+`lease_id`.
+
+| The body names | The run is on | Refusal |
+|---|---|---|
+| `owner_user_id` | the phone leased to that owner | `409 {"error": "no phone is leased to this owner; lease one with POST /sessions", "code": "no_lease"}` |
+| `owner_user_id` and `instance_id` and/or `lease_id` | that phone, if it is leased to that owner | `404 {"error": "phone not found", "code": "phone_not_found"}` |
+| `instance_id` and no owner | that phone, if it is not leased and carries no owner's state | the same `404` |
+| `lease_id` and no owner | | the same `404` |
+| none of them | an idle phone that carries no owner's state, else a new one | none; the run is `failed` if the pool is full |
+
+A phone that is another owner's is answered exactly like one that does not
+exist. A refused call is not queued and stores nothing. An owner,
+`instance_id` or `lease_id` that is not a string is
+`400 {"error": "<field> must be a string"}`. Before 2026-12-22 an
+`instance_id` was used whoever held it, an unknown one was `202` and then a
+`failed` operation, and the owner fields were ignored. A caller that runs on a
+leased phone must now name the owner who holds the lease.
+
+The record of a run made for an owner carries `owner_user_id` and is read
+with it: `GET /operations/<op_id>?owner_user_id=<owner>`. Without it, or with
+another owner, the answer is `404 {"error": "operation not found"}`, as for an
+id that does not exist. A run made with no owner is read by its id alone.
+
 The stored operation never holds the request's password or typed text, while
 it runs or after. `payload` is the request body as the log would show it: a
 password as `"***"`, `text` and the login's `username` as `"<12 chars>"`, a
@@ -353,8 +379,8 @@ description: [procedures.md](../procedures.md).
 |---|---|---|
 | `GET /procedures/surfaces` | | `{"surfaces": {"mobile": [...], ...}, "actions": [...], "sensitive": [...]}` |
 | `POST /procedures/validate` | `{"steps", "surface", "approve", "instance_id"}` | `{"valid": true, "steps", "count"}`; `400 {"valid": false, "error"}`; `200 {"valid": false, "needs_approval": true}` |
-| `POST /procedures` | `{"steps", "surface": "mobile", "sync": false, "approve": false, "instance_id", "purpose", "runtime"}` or a login shortcut `{"app_package" or "url", "login": {"username", "password", "password_label"}}` | `202 {"procedure_id", "status": "queued"}`, or with `sync: true` the finished record |
-| `GET /procedures/<id>` | | The record |
+| `POST /procedures` | `{"steps", "surface": "mobile", "sync": false, "approve": false, "owner_user_id", "instance_id", "lease_id", "purpose", "runtime"}` or a login shortcut `{"app_package" or "url", "login": {"username", "password", "password_label"}}` | `202 {"procedure_id", "status": "queued"}`, or with `sync: true` the finished record. `404 phone_not_found` and `409 no_lease` as for [`POST /operations`](#post-operations): the phone is chosen by the same rule |
+| `GET /procedures/<id>` | `?owner_user_id=` for a run made for an owner | The record; `404 {"error": "procedure not found"}` for an unknown id, and for a run made for an owner that the call does not name |
 
 A procedure record:
 
@@ -419,7 +445,9 @@ Refusals: `400 owner_required`, `400 bad_slot`, `403 forbidden` (another owner's
 `409 at_capacity`, `409 proxy_changed`, `429 slots_exhausted`, `503 profile_not_encrypted`.
 
 `GET /sessions/<owner>?purpose=browser` and `DELETE /sessions/<owner>?purpose=browser`
-read and release it (release keeps the profile: `"profile_kept": true`). Both
+read and release it. Release keeps the profile and answers
+`{"success": true, "released": true, "session": {...}, "profile_kept": true}`;
+before 2026-12-22 the browser session was under `released`. Both
 take `&slot=<slot>` or `&lease_id=<id>` (body or query) to name one of the
 owner's slots; the default is `main`. Releasing one slot never touches
 another; another owner's lease id is `403`. `/tickets` and

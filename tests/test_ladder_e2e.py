@@ -78,6 +78,7 @@ class DualPoolLadderE2ETests(unittest.TestCase):
         alice = self._alice_session()
         queued = self.orch.post("/operations", json={
             "operation": "login",
+            "owner_user_id": "alice",  # the phone is leased to alice: a run on it is made for her
             "instance_id": alice["instance_id"],
             "purpose": "automation",
             "app_package": "com.android.vending",
@@ -86,7 +87,7 @@ class DualPoolLadderE2ETests(unittest.TestCase):
         self.assertEqual(queued.status_code, 202)
         op_id = queued.json()["operation_id"]
         for _ in range(40):
-            poll = self.orch.get(f"/operations/{op_id}").json()
+            poll = self.orch.get(f"/operations/{op_id}", params={"owner_user_id": "alice"}).json()
             if poll.get("status") in {"done", "failed"}:
                 self.assertEqual(poll["status"], "done", poll)
                 break

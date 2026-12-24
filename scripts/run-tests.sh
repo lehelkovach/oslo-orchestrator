@@ -35,6 +35,7 @@ OFFLINE_SUITES=(
     "user-volumes:tests.test_user_volumes"
     "user-volumes-real:tests.test_user_volumes_real"
     "saved-state:tests.test_saved_state"
+    "operations-owner:tests.test_operations_owner"
     "oci-provider:tests.test_oci_compute_provider"
     "hibernate:tests.test_hibernate"
     "camera-hosts:tests.test_camera_hosts"
