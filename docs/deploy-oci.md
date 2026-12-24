@@ -145,9 +145,13 @@ real OCI tenancy or a real phone yet.**
    compared with a search summary of OCI's Core Services policy reference on
    2026-12-24; the other rows are from memory. No row was checked by a real
    call. The verbs are the ones the automation provider documents.
-2. **An x86 custom image** of a configured cuttlefish-cloud-phone host, with
-   its Control API token equal to `ORCH_CONTROL_API_TOKEN` and the ingest
-   routes (`GET /ingest`, `POST /ingest/key`).
+2. **An x86 custom image** of a configured cuttlefish-cloud-phone host with the
+   ingest routes (`GET /ingest`, `POST /ingest/key`) and **no** token in it: a
+   new host is given `ORCH_CONTROL_API_TOKEN` through cloud-init at launch, in
+   `/etc/cloud-phone/control-api.env`. It must be 16 or more characters and
+   different from `ORCH_API_TOKEN`. Whoever may read instances in the
+   compartment can read it there; the phone itself cannot reach the metadata
+   address (the host's firewall refuses it).
 3. **A public subnet**, because OBS publishes to the host's public address.
    Use a network security group (`ORCH_CAMERA_OCI_NSG_IDS`) that lets in TCP
    1935 from the people who stream and TCP 8080 (the Control API) **only from

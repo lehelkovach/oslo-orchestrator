@@ -85,6 +85,13 @@ def config_refusal(name, state_db, env=None):
         return str(exc)
     if why:
         return why
+    token = config["control_token"].reveal()
+    if not ocp.token_ok(token):
+        return ("ORCH_CAMERA_PROVIDER=oci needs ORCH_CONTROL_API_TOKEN, 16 or more letters, digits or ._~+/=-: "
+                "a new camera host is given it as its Control API token")
+    if token == (env.get("ORCH_API_TOKEN") or "").strip():
+        return ("ORCH_CONTROL_API_TOKEN must be different from ORCH_API_TOKEN: camera hosts are given the first, "
+                "and the second opens this orchestrator")
     if not state_db or state_db == ":memory:":
         return ("ORCH_CAMERA_PROVIDER=oci needs ORCH_STATE_DB: without it a restart forgets whose state is on "
                 "which camera host and what the month has cost")
