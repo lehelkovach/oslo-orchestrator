@@ -122,8 +122,11 @@ estimates what it costs. Code: `orchestrator/camera_hosts.py`,
 `orchestrator/spend.py`, and the same `providers/oci_compute.py` and
 `hibernate.py` as above. API:
 [Camera phones on demand](api/orchestrator.md#camera-phones-on-demand). Tests:
-suites `camera-hosts` and `spend` (fake OCI, fake phone). **Not tried against a
-real OCI tenancy or a real phone yet.**
+suites `camera-hosts` and `spend` (fake OCI, fake phone). Run once against a
+real OCI tenancy and a real phone on 2026-12-25: creating a host, the lease, the
+relay and the refusal of a second owner worked; idle stop, the screen stream and
+OBS video were not exercised
+([report](../.AGENT/reports/2026-12-25-camera-host-real-run.md)).
 
 ### Setting it up
 
