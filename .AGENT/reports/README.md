@@ -44,3 +44,4 @@ here. This is not an activity log: nothing is appended to an existing report.
 
 | Date | Report | Question | Verdict |
 |---|---|---|---|
+| 2026-12-25 | [Camera phones on demand: first run on a real OCI tenancy](2026-12-25-camera-host-real-run.md) | Does the orchestrator create, lease, relay to and guard a real Cuttlefish host with an instance principal? | Yes on one run; idle stop, the screen stream and OBS video were not exercised. |

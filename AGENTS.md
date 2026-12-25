@@ -112,7 +112,7 @@ its date.
 
 ## Outcome check
 
-- Where it runs: OCI A1 host `cloud-phone-orch-6c58` (production still runs the copy from redroid-cloud-phone until the owner approves the move)
+- Where it runs: OCI A1 hosts `cloud-phone-orch-6c58` (old redroid-cloud-phone copy, until the owner approves the move) and `oslo-orchestrator-2` (camera phones)
 - What to read there: `GET /health`, `GET /logs?type=ORC` and `GET /phones/<id>/logs` (needs `ORCH_API_TOKEN`); `journalctl -u cloud-phone-orchestrator`
 - How often: after every deploy, and daily while a pilot uses phones
 
