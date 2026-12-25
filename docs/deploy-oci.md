@@ -175,6 +175,10 @@ real OCI tenancy or a real phone yet.**
    | `ORCH_CAMERA_MONTH_USD` | 20 | The monthly limit of the estimate |
    | `ORCH_CAMERA_LONG_LEASE_HOURS` | 4 | |
 
+   With `ORCH_DEFAULT_PURPOSE=camera` a caller that names no purpose gets the
+   camera phone too ([Purpose and runtime](api/orchestrator.md#purpose-and-runtime)):
+   OSLO's ordinary phone tools then drive the person's camera phone.
+
    `ORCH_STATE_DB` must be set and hibernation must not be off (`HIBERNATE=0`,
    or another `ORCH_HIBERNATE_OCI_AUTH`), or the orchestrator refuses to start.
    The camera hosts need no entry in `ORCH_HIBERNATE_ALLOWLIST`; the hard

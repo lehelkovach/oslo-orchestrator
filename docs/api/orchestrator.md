@@ -60,11 +60,21 @@ Requests that create or pick a phone accept `purpose` or `runtime`:
 
 | Value | Resolves to |
 |---|---|
-| no value, `automation`, `play`, `mobile`, `phone`, `gapps`, `redroid`, `default` | `automation` on Redroid |
+| no value, `default` | `ORCH_DEFAULT_PURPOSE`: `automation` when unset |
+| `automation`, `play`, `mobile`, `phone`, `gapps`, `redroid` | `automation` on Redroid |
 | `camera`, `ingest`, `stream`, `rtmp`, `webrtc`, `cuttlefish`, `video`, `mic` | `camera` on Cuttlefish |
 | `runtime: "redroid"` / `"cuttlefish"` | Wins over `purpose` |
 
 Anything else is a `400`. The two pools never share instances.
+
+`ORCH_DEFAULT_PURPOSE=camera` is for an orchestrator whose only phones are
+camera phones: a caller that names no purpose (`POST /sessions`, `GET` and
+`DELETE /sessions/<owner>`, `POST /tickets`, `POST /sessions/<owner>/kill`,
+operations and procedures) then means the person's camera phone, the same
+lease `purpose: "camera"` names, and no ordinary phone is made beside it. A
+caller that says `automation` still gets the ordinary pool. A value that is
+neither purpose stops the orchestrator at start-up. `GET /health` reports
+`default_purpose` and `default_runtime`.
 
 ## Sessions (one phone per user)
 

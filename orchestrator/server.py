@@ -34,6 +34,7 @@ try:
         PURPOSE_CAMERA,
         RUNTIME_CUTTLEFISH,
         RUNTIME_REDROID,
+        default_purpose_refusal,
         resolve_purpose,
         runtime_for_purpose,
     )
@@ -43,6 +44,7 @@ except ImportError:  # python orchestrator/server.py
         PURPOSE_CAMERA,
         RUNTIME_CUTTLEFISH,
         RUNTIME_REDROID,
+        default_purpose_refusal,
         resolve_purpose,
         runtime_for_purpose,
     )
@@ -3629,8 +3631,8 @@ def health():
     return jsonify({
         "status": "ok" if auth["ok"] else "unauthorized",
         "auth": auth,
-        "default_purpose": PURPOSE_AUTOMATION,
-        "default_runtime": RUNTIME_REDROID,
+        "default_purpose": resolve_purpose(),
+        "default_runtime": runtime_for_purpose(),
         "deploy_mode": ORCH_DEPLOY_MODE,
         "runtime": _runtime_for_mode(),
         "instances": len(items),
@@ -3675,7 +3677,7 @@ def main():
     host = os.environ.get("ORCH_HOST", "127.0.0.1")
     port = int(os.environ.get("ORCH_PORT", "8090"))
     why = startup_refusal(host, ORCH_API_TOKEN) or volume_config_refusal() or provider_config_refusal() \
-        or camera_config_refusal()
+        or camera_config_refusal() or default_purpose_refusal()
     if why:
         logger.error(why)
         raise SystemExit(2)
@@ -3697,7 +3699,7 @@ def main():
         logger.warning("ORCH_STATE_DB unset: leases live in memory and a restart forgets every owner")
     logger.info(
         "Starting orchestrator on %s:%s (mode=%s default_runtime=%s)",
-        host, port, ORCH_DEPLOY_MODE, RUNTIME_REDROID,
+        host, port, ORCH_DEPLOY_MODE, runtime_for_purpose(),
     )
     app.run(host=host, port=port, threaded=True)
 
