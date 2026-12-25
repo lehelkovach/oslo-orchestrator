@@ -2,6 +2,7 @@
 """Orchestrator runtime pool: Redroid default, Cuttlefish on camera purpose."""
 
 import json
+import os
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -11,6 +12,7 @@ from orchestrator.runtimes import (
     PURPOSE_CAMERA,
     RUNTIME_CUTTLEFISH,
     RUNTIME_REDROID,
+    default_purpose_refusal,
     resolve_purpose,
     runtime_for_purpose,
 )
@@ -35,6 +37,87 @@ class PurposeMappingTests(unittest.TestCase):
     def test_unknown_purpose_rejected(self):
         with self.assertRaises(ValueError):
             resolve_purpose("toaster")
+
+
+class DefaultPurposeTests(unittest.TestCase):
+    """ORCH_DEFAULT_PURPOSE: what a request that names no purpose means."""
+
+    def test_unset_means_automation(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ORCH_DEFAULT_PURPOSE", None)
+            self.assertEqual(resolve_purpose(), PURPOSE_AUTOMATION)
+            self.assertEqual(resolve_purpose("default"), PURPOSE_AUTOMATION)
+            self.assertIsNone(default_purpose_refusal())
+
+    def test_camera_default_covers_only_requests_that_name_nothing(self):
+        with patch.dict(os.environ, {"ORCH_DEFAULT_PURPOSE": " Camera "}):
+            for nothing in (None, "", "default"):
+                self.assertEqual(resolve_purpose(nothing), PURPOSE_CAMERA)
+                self.assertEqual(runtime_for_purpose(nothing), RUNTIME_CUTTLEFISH)
+            self.assertEqual(resolve_purpose("automation"), PURPOSE_AUTOMATION)
+            self.assertEqual(resolve_purpose("phone"), PURPOSE_AUTOMATION)
+            self.assertEqual(resolve_purpose(None, runtime="redroid"), PURPOSE_AUTOMATION)
+            self.assertIsNone(default_purpose_refusal())
+
+    def test_a_value_that_is_no_purpose_is_refused_at_start_and_not_used(self):
+        for bad in ("toaster", "default", "browser"):
+            with patch.dict(os.environ, {"ORCH_DEFAULT_PURPOSE": bad}):
+                self.assertIn("ORCH_DEFAULT_PURPOSE", default_purpose_refusal())
+                self.assertEqual(resolve_purpose(), PURPOSE_AUTOMATION)
+
+
+class CameraByDefaultTests(unittest.TestCase):
+    """With ORCH_DEFAULT_PURPOSE=camera a caller that names no purpose leases, reads and releases the camera phone."""
+
+    def setUp(self):
+        self._env = patch.dict(os.environ, {"ORCH_DEFAULT_PURPOSE": "camera"})
+        self._env.start()
+        for store in (orch._instances, orch._leases, orch._user_sessions, orch._ops):
+            store.clear()
+        orch.ORCH_DEPLOY_MODE = "mock"
+        orch.ORCH_API_TOKEN = ""
+        orch.ORCH_MAX_INSTANCES = 5
+        orch.ORCH_MAX_REDROID_INSTANCES = 3
+        orch.ORCH_MAX_CUTTLEFISH_INSTANCES = 2
+        orch.ORCH_MOCK_API_URL = "http://127.0.0.1:8080"
+        orch.ORCH_MOCK_CAMERA_API_URL = ""
+        self.client = orch.app.test_client()
+
+    def tearDown(self):
+        self._env.stop()
+        for store in (orch._instances, orch._leases, orch._user_sessions, orch._ops):
+            store.clear()
+
+    def test_a_session_without_a_purpose_is_the_camera_phone(self):
+        made = self.client.post("/sessions", json={"owner_user_id": "alice"})
+        self.assertEqual(made.status_code, 201)
+        sess = made.get_json()["session"]
+        self.assertEqual((sess["purpose"], sess["runtime"]), (PURPOSE_CAMERA, RUNTIME_CUTTLEFISH))
+        self.assertTrue(sess["ingest"]["rtmp_url"].startswith("rtmp://"))
+        # The same lease, whether the caller names the camera or nothing.
+        again = self.client.post("/sessions", json={"owner_user_id": "alice", "purpose": "camera"}).get_json()
+        self.assertFalse(again["created"])
+        self.assertEqual(again["session"]["instance_id"], sess["instance_id"])
+        read = self.client.get("/sessions/alice")
+        self.assertEqual(read.status_code, 200)
+        self.assertEqual(read.get_json()["instance_id"], sess["instance_id"])
+
+    def test_a_ticket_without_a_purpose_is_for_the_camera_phone(self):
+        sess = self.client.post("/sessions", json={"owner_user_id": "alice"}).get_json()["session"]
+        minted = self.client.post("/tickets", json={"owner_user_id": "alice"})
+        self.assertEqual(minted.status_code, 201, minted.get_json())
+        self.assertEqual(orch._tickets.check(minted.get_json()["ticket"], kind="phone")["lease_id"], sess["lease_id"])
+
+    def test_health_says_what_the_default_is(self):
+        body = self.client.get("/health").get_json()
+        self.assertEqual((body["default_purpose"], body["default_runtime"]), (PURPOSE_CAMERA, RUNTIME_CUTTLEFISH))
+
+    def test_release_without_a_purpose_releases_the_camera_phone(self):
+        sess = self.client.post("/sessions", json={"owner_user_id": "alice"}).get_json()["session"]
+        gone = self.client.delete("/sessions/alice")
+        self.assertEqual(gone.status_code, 200)
+        self.assertFalse(orch._is_lease_valid(sess["instance_id"]))
+        self.assertEqual(self.client.get("/sessions/alice").status_code, 404)
 
 
 class RuntimePoolTests(unittest.TestCase):

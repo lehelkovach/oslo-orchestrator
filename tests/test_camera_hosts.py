@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 import requests
 
@@ -684,6 +685,45 @@ class IsolationTests(Base):
             self.assertEqual(self.call(method, "/sessions/alice%1Fcamera").status_code, 404)
         self.assertEqual(self.call("POST", "/sessions/alice%1Fcamera/kill").status_code, 404)
         self.assertEqual(self.call("GET", "/sessions/alice?purpose=camera").status_code, 200)
+
+
+class CameraByDefaultTests(Base):
+    """ORCH_DEFAULT_PURPOSE=camera: a caller that names no purpose (OSLO's ordinary phone tools) gets the camera phone."""
+
+    def setUp(self):
+        env = patch.dict(os.environ, {"ORCH_DEFAULT_PURPOSE": "camera"})
+        env.start()
+        self.addCleanup(env.stop)
+        super().setUp()
+
+    def plain(self, owner="alice"):
+        return self.call("POST", "/sessions", json={"owner_user_id": owner, "ttl_seconds": 3600, "provision": False})
+
+    def test_a_caller_that_names_nothing_gets_the_persons_camera_phone(self):
+        camera = self.lease("alice")
+        again = self.plain("alice")
+        self.assertEqual(again.status_code, 200, again.get_data(as_text=True))
+        body = again.get_json()
+        self.assertEqual(body["session"]["lease_id"], camera["lease_id"])
+        self.assertEqual(body["session"]["ingest"]["stream_key"], camera["ingest"]["stream_key"])
+        self.assertEqual(self.phone.told, [camera["ingest"]["stream_key"]])  # the running stream is not cut
+        self.assertTrue(body["ticket"] and body["relay"]["phone_api_url"])
+        minted = self.call("POST", "/tickets", json={"owner_user_id": "alice"})
+        self.assertEqual(minted.status_code, 201, minted.get_data(as_text=True))
+        self.assertEqual(orch._tickets.check(minted.get_json()["ticket"], kind="phone")["lease_id"], camera["lease_id"])
+        self.assertEqual(self.call("GET", "/sessions/alice").get_json()["lease_id"], camera["lease_id"])
+        self.assertEqual(self.call("DELETE", "/sessions/alice").get_json()["session"]["purpose"], "camera")
+        self.assertEqual(self.call("GET", "/sessions/alice?purpose=camera").status_code, 404)
+
+    def test_no_ordinary_phone_is_made_beside_it(self):
+        camera = self.lease("alice")
+        asked = self.call("POST", "/sessions", json={"owner_user_id": "alice"})  # may make a phone: provision is on
+        self.assertEqual(asked.get_json()["session"]["lease_id"], camera["lease_id"])
+        self.assertEqual([i["purpose"] for i in orch._instances.values()], ["camera"])
+
+    def test_a_caller_that_does_not_ask_for_a_new_host_gets_none(self):
+        self.assertPlain(self.plain("alice"), "no_phone_free")
+        self.assertEqual(self.launches, [])
 
 
 class SpendTests(Base):
